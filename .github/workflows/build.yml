@@ -117,6 +117,13 @@ jobs:
             tail -40 gradle-dist.log | while IFS= read -r line; do echo "::error::$line"; done
           fi
           exit $code
+      - name: upload gradle log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-dist-log-${{ matrix.os }}
+          path: gradle-dist.log
+          if-no-files-found: ignore
       - name: verify native library is inside the package
         shell: bash
         run: |
