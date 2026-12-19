@@ -1,0 +1,124 @@
+//! commander-core: the UI-independent core shared by the Compose desktop
+//! app, a future Rust UI, the Total Commander WFX plugin and the CLI.
+//!
+//! Boundary rules:
+//! - Pure Rust, zero UI dependencies.
+//! - Commands in ([`Command`]), events out ([`Event`] channel), state via
+//!   snapshots ([`TaskSnapshot`]). No async runtime leaks across.
+//! - Domain state (devices, queue, progress) lives here; focus, scroll,
+//!   theme and animation live in each UI shell.
+
+pub mod backend;
+pub mod model;
+pub mod queue;
+pub mod session;
+
+pub use model::{
+    Command, CoreError, CoreResult, DeviceInfo, Endpoint, Event, FileEntry, Location, TaskId,
+    TaskKind, TaskSnapshot, TaskStatus,
+};
+pub use session::Session;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("commander-core-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn wait_finished(rx: &mpsc::Receiver<Event>, count: usize) -> Vec<Event> {
+        let mut seen = Vec::new();
+        let mut finished = 0;
+        while finished < count {
+            let event = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if matches!(event, Event::TaskFinished { .. }) {
+                finished += 1;
+            }
+            seen.push(event);
+        }
+        seen
+    }
+
+    use std::sync::mpsc;
+
+    #[test]
+    fn local_copy_reports_progress_and_finishes() {
+        let src_dir = temp_dir("src");
+        let dst_dir = temp_dir("dst");
+        std::fs::write(src_dir.join("a.bin"), vec![7u8; 200_000]).unwrap();
+
+        let (session, rx) = Session::new();
+        let ids = session
+            .execute(Command::EnqueueCopy {
+                src: Location::local(src_dir.join("a.bin").to_string_lossy()),
+                dst_dir: Location::local(dst_dir.to_string_lossy()),
+            })
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        let events = wait_finished(&rx, 1);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::TaskProgress { transferred, .. } if *transferred > 0)));
+        assert_eq!(std::fs::read(dst_dir.join("a.bin")).unwrap().len(), 200_000);
+        let tasks = session.tasks();
+        assert_eq!(tasks[0].status, TaskStatus::Finished);
+        assert_eq!(tasks[0].percent(), Some(100.0));
+    }
+
+    #[test]
+    fn directory_copy_expands_recursively_in_order() {
+        let src_dir = temp_dir("tree");
+        let dst_dir = temp_dir("tree-dst");
+        std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+        std::fs::write(src_dir.join("sub/b.txt"), b"hello").unwrap();
+        std::fs::write(src_dir.join("c.txt"), b"world").unwrap();
+
+        let (session, rx) = Session::new();
+        let ids = session
+            .execute(Command::EnqueueCopy {
+                src: Location::local(src_dir.to_string_lossy()),
+                dst_dir: Location::local(dst_dir.to_string_lossy()),
+            })
+            .unwrap();
+        // mkdir root, mkdir sub, copy b.txt, copy c.txt (order may vary by
+        // listing sort, but parents precede children).
+        assert_eq!(ids.len(), 4);
+        wait_finished(&rx, 4);
+        let root_name = src_dir.file_name().unwrap().to_string_lossy();
+        assert_eq!(
+            std::fs::read(dst_dir.join(&*root_name).join("sub/b.txt")).unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            std::fs::read(dst_dir.join(&*root_name).join("c.txt")).unwrap(),
+            b"world"
+        );
+    }
+
+    #[test]
+    fn paused_queue_holds_tasks_until_resume() {
+        let src_dir = temp_dir("pause-src");
+        let dst_dir = temp_dir("pause-dst");
+        std::fs::write(src_dir.join("a.txt"), b"data").unwrap();
+
+        let (session, rx) = Session::new();
+        session.execute(Command::PauseQueue).unwrap();
+        session
+            .execute(Command::EnqueueCopy {
+                src: Location::local(src_dir.join("a.txt").to_string_lossy()),
+                dst_dir: Location::local(dst_dir.to_string_lossy()),
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!dst_dir.join("a.txt").exists());
+        session.execute(Command::ResumeQueue).unwrap();
+        wait_finished(&rx, 1);
+        assert!(dst_dir.join("a.txt").exists());
+    }
+}

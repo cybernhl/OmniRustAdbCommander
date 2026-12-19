@@ -1,0 +1,8 @@
+[package]
+name = "commander-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+radb = { path = "../radb", features = ["blocking"], default-features = false }
+serde = { workspace = true }

@@ -1,0 +1,185 @@
+//! Domain model shared by every UI shell (Compose / egui / WFX / CLI).
+//! Nothing in here knows about windows, themes, focus or scroll positions.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Where a path lives: the local filesystem or one Android device.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Endpoint {
+    Local,
+    Adb { serial: String },
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Endpoint::Local => write!(f, "local"),
+            Endpoint::Adb { serial } => write!(f, "adb:{serial}"),
+        }
+    }
+}
+
+/// A fully qualified location a pane can point at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Location {
+    pub endpoint: Endpoint,
+    pub path: String,
+}
+
+impl Location {
+    pub fn local(path: impl Into<String>) -> Self {
+        Self {
+            endpoint: Endpoint::Local,
+            path: path.into(),
+        }
+    }
+
+    pub fn adb(serial: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            endpoint: Endpoint::Adb {
+                serial: serial.into(),
+            },
+            path: path.into(),
+        }
+    }
+
+    /// Join a child name using the endpoint's separator convention.
+    pub fn join(&self, name: &str) -> Location {
+        let sep = match self.endpoint {
+            Endpoint::Local if cfg!(windows) => '\\',
+            _ => '/',
+        };
+        let base = self.path.trim_end_matches(['/', '\\']);
+        Location {
+            endpoint: self.endpoint.clone(),
+            path: format!("{base}{sep}{name}"),
+        }
+    }
+}
+
+impl fmt::Display for Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.endpoint, self.path)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub size: u64,
+    /// Unix timestamp seconds, if known.
+    pub modified: Option<u64>,
+    pub is_dir: bool,
+    pub is_hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub serial: String,
+    /// ADB state string: "device", "unauthorized", "offline", ...
+    pub state: String,
+}
+
+pub type TaskId = u64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskKind {
+    Copy { src: Location, dst: Location },
+    Mkdir { dst: Location },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Finished,
+    Failed(String),
+    Cancelled,
+}
+
+/// Point-in-time view of one queued task. UIs render from snapshots and
+/// apply [`Event`]s between snapshots; they never own queue state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskSnapshot {
+    pub id: TaskId,
+    pub kind: TaskKind,
+    pub status: TaskStatus,
+    pub transferred: u64,
+    pub total: Option<u64>,
+}
+
+impl TaskSnapshot {
+    pub fn percent(&self) -> Option<f64> {
+        match self.total {
+            Some(0) => Some(100.0),
+            Some(total) => Some((self.transferred as f64 / total as f64 * 100.0).min(100.0)),
+            None => None,
+        }
+    }
+}
+
+/// Everything a UI can ask the core to do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    /// Expand directories recursively and append copy tasks to the queue.
+    EnqueueCopy {
+        src: Location,
+        dst_dir: Location,
+    },
+    CancelTask {
+        id: TaskId,
+    },
+    PauseQueue,
+    ResumeQueue,
+    /// Kill the ADB server and start it again, then rescan devices.
+    RestartAdbServer,
+    RefreshDevices,
+}
+
+/// Everything the core tells UIs. Delivered on a channel; the Compose shell
+/// bridges it to StateFlow, a Rust UI polls it per frame, the CLI prints it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Event {
+    DevicesChanged(Vec<DeviceInfo>),
+    TaskQueued(TaskSnapshot),
+    TaskStarted {
+        id: TaskId,
+    },
+    TaskProgress {
+        id: TaskId,
+        transferred: u64,
+        total: Option<u64>,
+    },
+    TaskFinished {
+        id: TaskId,
+    },
+    TaskFailed {
+        id: TaskId,
+        message: String,
+    },
+    TaskCancelled {
+        id: TaskId,
+    },
+    QueuePaused,
+    QueueResumed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreError(pub String);
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+impl From<std::io::Error> for CoreError {
+    fn from(e: std::io::Error) -> Self {
+        CoreError(e.to_string())
+    }
+}
+
+pub type CoreResult<T> = Result<T, CoreError>;

@@ -1,0 +1,7 @@
+[package]
+name = "commander-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+commander-core = { path = "../commander-core" }

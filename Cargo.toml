@@ -6,6 +6,8 @@ members = [
     "backend",
     "media-scanner",
     "common",
+    "commander-core",
+    "commander-cli",
 ]
 exclude = ["radb"]
 resolver = "2"
