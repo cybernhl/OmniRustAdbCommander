@@ -110,7 +110,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          ./gradlew :desktopApp:createDistributable --console=plain > gradle-dist.log 2>&1
+          sh gradlew :desktopApp:createDistributable --console=plain > gradle-dist.log 2>&1
           code=$?
           tail -60 gradle-dist.log
           if [ $code -ne 0 ]; then
