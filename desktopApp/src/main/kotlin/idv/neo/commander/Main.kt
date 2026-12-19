@@ -13,19 +13,29 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.DpSize
@@ -34,7 +44,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
-import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
+import kotlinx.coroutines.launch
 
 // ---------------------------------------------------------------------------
 // Theme：三套配色，之後加新配色只要多一組 CommanderColors。
@@ -110,128 +122,205 @@ val AllThemes = listOf(TcClassicColors, DarkProColors, SlateColors)
 val LocalCommanderColors = staticCompositionLocalOf { TcClassicColors }
 
 // ---------------------------------------------------------------------------
-// UI 資料模型（骨架假資料；之後由 commander-core 的 Event 餵入）
-// ---------------------------------------------------------------------------
-
-data class FileRow(
-    val name: String,
-    val size: String,
-    val date: String,
-    val isDir: Boolean = false,
-)
-
-data class TransferTaskUi(
-    val title: String,
-    val progress: Float, // 0f..1f
-    val status: String,
-)
-
-private val LeftFiles = listOf(
-    FileRow("[照片資料夾]", "<DIR>", "12/19", isDir = true),
-    FileRow("影片.mp4", "842 MB", "12/18"),
-    FileRow("文件.pdf", "3.2 MB", "12/18"),
-    FileRow("專案備份.zip", "1.4 GB", "12/17"),
-    FileRow("資料庫.sql", "96 MB", "12/17"),
-)
-
-private val RightFiles = listOf(
-    FileRow("[DCIM]", "<DIR>", "12/19", isDir = true),
-    FileRow("[Documents]", "<DIR>", "12/15", isDir = true),
-    FileRow("[Download]", "<DIR>", "12/20", isDir = true),
-)
-
-// ---------------------------------------------------------------------------
-// 入口
+// 入口：接 commander-core（JNI）。native 載入失敗不 crash，顯示錯誤狀態。
 // ---------------------------------------------------------------------------
 
 fun main() = application {
     val windowState = rememberWindowState(size = DpSize(1280.dp, 860.dp))
+    var copyAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var reloadAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     Window(
         onCloseRequest = ::exitApplication,
         title = "OmniCommander",
         state = windowState,
+        onPreviewKeyEvent = { event ->
+            when {
+                event.type == KeyEventType.KeyDown && event.key == Key.F5 -> {
+                    copyAction?.invoke(); true
+                }
+                event.type == KeyEventType.KeyDown && event.isCtrlPressed &&
+                    event.key == Key.R -> {
+                    reloadAction?.invoke(); true
+                }
+                else -> false
+            }
+        },
     ) {
         var theme by remember { mutableStateOf(TcClassicColors) }
         CompositionLocalProvider(LocalCommanderColors provides theme) {
-            CommanderApp(onThemeChange = { theme = it })
+            CommanderApp(
+                onThemeChange = { theme = it },
+                registerActions = { copy, reload ->
+                    copyAction = copy
+                    reloadAction = reload
+                },
+            )
         }
     }
 }
 
-@Composable
-private fun CommanderApp(onThemeChange: (CommanderColors) -> Unit) {
-    val colors = LocalCommanderColors.current
-    var activePane by remember { mutableStateOf(0) } // 0 = 左, 1 = 右
-    var leftSelected by remember { mutableStateOf(setOf(1, 2)) }
-    var rightSelected by remember { mutableStateOf(emptySet<Int>()) }
+private class PaneState(initial: Location) {
+    var location by mutableStateOf(initial)
+    var files by mutableStateOf<List<FileEntryUi>>(emptyList())
+    var selected by mutableStateOf<String?>(null)
+}
 
-    // 佇列假進度：第一批跑完，第二批自動接續，循環示範狀態。
-    var tasks by remember {
+@Composable
+private fun CommanderApp(
+    onThemeChange: (CommanderColors) -> Unit,
+    registerActions: (copy: () -> Unit, reload: () -> Unit) -> Unit,
+) {
+    val colors = LocalCommanderColors.current
+    val scope = rememberCoroutineScope()
+
+    // native 載入失敗時 client = null，UI 顯示錯誤、窗格空，不 crash。
+    val clientResult = remember { runCatching { CoreClient.create() } }
+    val client = clientResult.getOrNull()
+    DisposableEffect(client) {
+        onDispose { client?.close() }
+    }
+
+    var status by remember {
         mutableStateOf(
-            listOf(
-                TransferTaskUi("影片.mp4 + 文件.pdf → /sdcard/Download", 0f, "等待中"),
-                TransferTaskUi("專案備份.zip → /sdcard/Download", 0f, "佇列中"),
-            )
+            clientResult.exceptionOrNull()?.let { "native core 載入失敗：${it.message}" }
+                ?: "就緒"
         )
     }
-    LaunchedEffect(Unit) {
-        while (true) {
-            for (index in tasks.indices) {
-                var p = 0f
-                while (p < 1f) {
-                    p = (p + 0.02f).coerceAtMost(1f)
-                    tasks = tasks.mapIndexed { i, task ->
-                        when {
-                            i == index -> task.copy(
-                                progress = p,
-                                status = if (p >= 1f) "完成" else "38 MB/s · ${(p * 100).toInt()}%",
-                            )
-                            i > index -> task.copy(progress = 0f, status = "佇列中")
-                            else -> task
-                        }
-                    }
-                    delay(70)
+    val devicesState: androidx.compose.runtime.State<List<DeviceInfoUi>> =
+        client?.devices?.collectAsState()
+            ?: remember { mutableStateOf(emptyList()) }
+    val devices by devicesState
+    val tasksState: androidx.compose.runtime.State<List<TaskUi>> =
+        client?.tasks?.collectAsState()
+            ?: remember { mutableStateOf(emptyList()) }
+    val tasks by tasksState
+
+    val left = remember { PaneState(Location.home()) }
+    val right = remember { PaneState(Location.home()) }
+    var rightTouched by remember { mutableStateOf(false) }
+    var activePane by remember { mutableStateOf(0) }
+
+    fun pane(index: Int) = if (index == 0) left else right
+
+    fun reload(index: Int) {
+        val c = client ?: return
+        val target = pane(index)
+        scope.launch {
+            c.listDir(target.location)
+                .onSuccess { target.files = it }
+                .onFailure {
+                    target.files = emptyList()
+                    status = "讀取 ${target.location.display()} 失敗：${it.message}"
                 }
-            }
-            delay(1600)
-            tasks = tasks.map { it.copy(progress = 0f, status = "等待中") }
         }
+    }
+
+    fun reloadAll() {
+        reload(0); reload(1)
+        client?.let { c ->
+            scope.launch {
+                c.refreshDevices().onFailure { status = "裝置掃描失敗：${it.message}" }
+            }
+        }
+    }
+
+    fun navigate(index: Int, location: Location) {
+        if (index == 1) rightTouched = true
+        pane(index).location = location
+        pane(index).selected = null
+        reload(index)
+    }
+
+    fun copySelected() {
+        val c = client ?: run { status = "native core 未載入，無法傳輸"; return }
+        val srcPane = pane(activePane)
+        val dstPane = pane(1 - activePane)
+        val name = srcPane.selected ?: run { status = "先選一個檔案或資料夾再按 F5"; return }
+        scope.launch {
+            c.enqueueCopy(srcPane.location.join(name), dstPane.location)
+                .onSuccess { status = "已加入佇列：$name → ${dstPane.location.display()}（${it.size} 個任務）" }
+                .onFailure { status = "加入佇列失敗：${it.message}" }
+        }
+    }
+
+    LaunchedEffect(client) {
+        if (client != null) {
+            reloadAll()
+            client.refreshTasks()
+        }
+    }
+    // 右窗格預設：有裝置就顯示第一台的 /sdcard（使用者手動導航後不再搶）。
+    LaunchedEffect(devices) {
+        val first = devices.firstOrNull()
+        if (first != null && !rightTouched) {
+            right.location = Location.adb(first.serial, "/sdcard")
+            reload(1)
+        }
+    }
+    // 任務完成後刷新兩邊列表。
+    LaunchedEffect(client) {
+        client?.events?.collect { event ->
+            if (event is CoreEvent.TaskFinished) {
+                reload(0); reload(1)
+            }
+            if (event is CoreEvent.TaskFailed) {
+                status = "任務 ${event.id} 失敗：${event.message}"
+            }
+        }
+    }
+    LaunchedEffect(Unit) {
+        registerActions({ copySelected() }, { reloadAll() })
     }
 
     Column(
         modifier = Modifier.fillMaxSize().background(colors.bg).padding(6.dp),
     ) {
-        DriveBar(onThemeChange = onThemeChange)
+        DriveBar(
+            devices = devices,
+            onThemeChange = onThemeChange,
+            onHome = { navigate(activePane, Location.home()) },
+            onDevice = { device -> navigate(activePane, Location.adb(device.serial, "/sdcard")) },
+            onRefresh = { reloadAll() },
+            onRestartAdb = {
+                val c = client ?: run { status = "native core 未載入"; return@DriveBar }
+                scope.launch {
+                    status = "重啟 ADB server 中…"
+                    c.restartAdb()
+                        .onSuccess { status = "ADB server 已重啟"; reloadAll() }
+                        .onFailure { status = "重啟 ADB server 失敗：${it.message}" }
+                }
+            },
+        )
         Spacer(Modifier.height(6.dp))
         Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
             FilePane(
-                path = "C:\\來源",
-                files = LeftFiles,
-                selected = leftSelected,
+                state = left,
                 active = activePane == 0,
                 modifier = Modifier.weight(1f).fillMaxHeight(),
                 onActivate = { activePane = 0 },
-                onToggleSelect = { i ->
-                    leftSelected = if (i in leftSelected) leftSelected - i else leftSelected + i
-                },
+                onNavigate = { navigate(0, it) },
             )
             Spacer(Modifier.width(6.dp))
             FilePane(
-                path = "ADB · Pixel 8 · /sdcard",
-                files = RightFiles,
-                selected = rightSelected,
+                state = right,
                 active = activePane == 1,
                 modifier = Modifier.weight(1f).fillMaxHeight(),
                 onActivate = { activePane = 1 },
-                onToggleSelect = { i ->
-                    rightSelected = if (i in rightSelected) rightSelected - i else rightSelected + i
-                },
+                onNavigate = { navigate(1, it) },
             )
         }
         Spacer(Modifier.height(6.dp))
         QueuePanel(tasks)
         Spacer(Modifier.height(6.dp))
-        FKeyBar()
+        FKeyBar(onCopy = { copySelected() })
+        Spacer(Modifier.height(4.dp))
+        BasicText(
+            status,
+            style = TextStyle(color = colors.muted, fontSize = 11.sp),
+            modifier = Modifier.fillMaxWidth()
+                .background(colors.header, RoundedCornerShape(4.dp))
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        )
     }
 }
 
@@ -240,31 +329,29 @@ private fun CommanderApp(onThemeChange: (CommanderColors) -> Unit) {
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun DriveBar(onThemeChange: (CommanderColors) -> Unit) {
+private fun DriveBar(
+    devices: List<DeviceInfoUi>,
+    onThemeChange: (CommanderColors) -> Unit,
+    onHome: () -> Unit,
+    onDevice: (DeviceInfoUi) -> Unit,
+    onRefresh: () -> Unit,
+    onRestartAdb: () -> Unit,
+) {
     val colors = LocalCommanderColors.current
     Row(verticalAlignment = Alignment.CenterVertically) {
-        DriveChip("C:", active = true)
-        DriveChip("D:", active = false)
-        DriveChip("E:", active = false)
-        // 裝置插上才出現的 ADB 裝置槽（骨架先固定顯示範例）。
-        Box(
-            modifier = Modifier
-                .padding(start = 4.dp)
-                .background(colors.selection, RoundedCornerShape(4.dp))
-                .border(1.dp, colors.line, RoundedCornerShape(4.dp))
-                .padding(horizontal = 8.dp, vertical = 3.dp),
-        ) {
-            BasicText(
-                "ADB · Pixel 8",
-                style = TextStyle(color = colors.onSelection, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+        Chip("本機 Home", highlighted = false, onClick = onHome)
+        // 裝置插上才出現裝置槽，沒裝置就不顯示。
+        devices.forEach { device ->
+            Chip(
+                "ADB · ${device.serial}" +
+                    if (device.state != "device") "（${device.state}）" else "",
+                highlighted = true,
+                onClick = { onDevice(device) },
             )
         }
+        Chip("Ctrl+R 重新整理", highlighted = false, onClick = onRefresh)
+        Chip("重啟 ADB server", highlighted = false, onClick = onRestartAdb)
         Spacer(Modifier.weight(1f))
-        BasicText(
-            "Ctrl+R 重新整理 · 重啟 ADB server",
-            style = TextStyle(color = colors.muted, fontSize = 11.sp),
-        )
-        Spacer(Modifier.width(10.dp))
         AllThemes.forEach { theme ->
             Box(
                 modifier = Modifier
@@ -290,19 +377,20 @@ private fun DriveBar(onThemeChange: (CommanderColors) -> Unit) {
 }
 
 @Composable
-private fun DriveChip(label: String, active: Boolean) {
+private fun Chip(label: String, highlighted: Boolean, onClick: () -> Unit) {
     val colors = LocalCommanderColors.current
     Box(
         modifier = Modifier
             .padding(end = 4.dp)
-            .background(if (active) colors.accent else colors.button, RoundedCornerShape(4.dp))
+            .background(if (highlighted) colors.selection else colors.button, RoundedCornerShape(4.dp))
             .border(1.dp, colors.line, RoundedCornerShape(4.dp))
-            .padding(horizontal = 10.dp, vertical = 3.dp),
+            .clickable { onClick() }
+            .padding(horizontal = 8.dp, vertical = 3.dp),
     ) {
         BasicText(
             label,
             style = TextStyle(
-                color = if (active) colors.onAccent else colors.ink,
+                color = if (highlighted) colors.onSelection else colors.ink,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
             ),
@@ -310,31 +398,58 @@ private fun DriveChip(label: String, active: Boolean) {
     }
 }
 
+private fun formatSize(entry: FileEntryUi): String {
+    if (entry.isDir) return "<DIR>"
+    val size = entry.size
+    return when {
+        size < 1024 -> "$size B"
+        size < 1024 * 1024 -> "%.1f KB".format(size / 1024.0)
+        size < 1024L * 1024 * 1024 -> "%.1f MB".format(size / 1048576.0)
+        else -> "%.2f GB".format(size / 1073741824.0)
+    }
+}
+
+private fun formatDate(modified: Long?): String =
+    modified?.let { SimpleDateFormat("yyyy-MM-dd HH:mm").format(Date(it * 1000)) } ?: ""
+
 @Composable
 private fun FilePane(
-    path: String,
-    files: List<FileRow>,
-    selected: Set<Int>,
+    state: PaneState,
     active: Boolean,
     modifier: Modifier = Modifier,
     onActivate: () -> Unit,
-    onToggleSelect: (Int) -> Unit,
+    onNavigate: (Location) -> Unit,
 ) {
     val colors = LocalCommanderColors.current
+    var lastClickName by remember { mutableStateOf<String?>(null) }
+    var lastClickTime by remember { mutableStateOf(0L) }
+
+    fun onRowClick(entry: FileEntryUi) {
+        onActivate()
+        val now = System.currentTimeMillis()
+        val isDouble = lastClickName == entry.name && now - lastClickTime < 400
+        lastClickName = entry.name
+        lastClickTime = now
+        if (isDouble && entry.isDir) {
+            onNavigate(state.location.join(entry.name))
+        } else {
+            state.selected = entry.name
+        }
+    }
+
     Column(
         modifier = modifier
             .background(colors.pane, RoundedCornerShape(4.dp))
             .border(1.dp, colors.line, RoundedCornerShape(4.dp))
             .clickable { onActivate() },
     ) {
-        // 路徑列：active 窗格用 accent 色（TC 風格）。
         Box(
             modifier = Modifier.fillMaxWidth()
                 .background(if (active) colors.accent else colors.header)
                 .padding(horizontal = 8.dp, vertical = 5.dp),
         ) {
             BasicText(
-                path,
+                state.location.display(),
                 style = TextStyle(
                     color = if (active) colors.onAccent else colors.ink,
                     fontSize = 12.sp,
@@ -348,56 +463,79 @@ private fun FilePane(
                 .padding(horizontal = 8.dp, vertical = 3.dp),
         ) {
             BasicText("Name", style = TextStyle(color = colors.muted, fontSize = 11.sp), modifier = Modifier.weight(1f))
-            BasicText("Size", style = TextStyle(color = colors.muted, fontSize = 11.sp), modifier = Modifier.width(70.dp))
-            BasicText("Date", style = TextStyle(color = colors.muted, fontSize = 11.sp), modifier = Modifier.width(60.dp))
+            BasicText("Size", style = TextStyle(color = colors.muted, fontSize = 11.sp), modifier = Modifier.width(80.dp))
+            BasicText("Date", style = TextStyle(color = colors.muted, fontSize = 11.sp), modifier = Modifier.width(120.dp))
         }
-        files.forEachIndexed { index, file ->
-            val isSelected = index in selected
-            Row(
-                modifier = Modifier.fillMaxWidth()
-                    .background(if (isSelected) colors.selection else Color.Transparent)
-                    .clickable {
-                        onActivate()
-                        onToggleSelect(index)
+        LazyColumn(modifier = Modifier.fillMaxSize()) {
+            state.location.parent()?.let { parent ->
+                item(key = "..") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .clickable {
+                                onActivate()
+                                onNavigate(parent)
+                            }
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        BasicText(
+                            "[..]",
+                            style = TextStyle(
+                                color = colors.accent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
+                        BasicText("<DIR>", style = TextStyle(color = colors.muted, fontSize = 12.sp), modifier = Modifier.width(80.dp))
+                        Spacer(Modifier.width(120.dp))
                     }
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-            ) {
-                BasicText(
-                    file.name,
-                    style = TextStyle(
-                        color = when {
-                            isSelected -> colors.onSelection
-                            file.isDir -> colors.accent
-                            else -> colors.ink
-                        },
-                        fontSize = 12.sp,
-                        fontWeight = if (file.isDir) FontWeight.Bold else FontWeight.Normal,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-                BasicText(
-                    file.size,
-                    style = TextStyle(
-                        color = if (isSelected) colors.onSelection else colors.muted,
-                        fontSize = 12.sp,
-                    ),
-                    modifier = Modifier.width(70.dp),
-                )
-                BasicText(
-                    file.date,
-                    style = TextStyle(
-                        color = if (isSelected) colors.onSelection else colors.muted,
-                        fontSize = 12.sp,
-                    ),
-                    modifier = Modifier.width(60.dp),
-                )
+                }
+            }
+            itemsIndexed(state.files, key = { _, entry -> entry.name }) { _, entry ->
+                val isSelected = entry.name == state.selected
+                Row(
+                    modifier = Modifier.fillMaxWidth()
+                        .background(if (isSelected) colors.selection else Color.Transparent)
+                        .clickable { onRowClick(entry) }
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    BasicText(
+                        if (entry.isDir) "[${entry.name}]" else entry.name,
+                        style = TextStyle(
+                            color = when {
+                                isSelected -> colors.onSelection
+                                entry.isDir -> colors.accent
+                                else -> colors.ink
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = if (entry.isDir) FontWeight.Bold else FontWeight.Normal,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    )
+                    BasicText(
+                        formatSize(entry),
+                        style = TextStyle(
+                            color = if (isSelected) colors.onSelection else colors.muted,
+                            fontSize = 12.sp,
+                        ),
+                        modifier = Modifier.width(80.dp),
+                    )
+                    BasicText(
+                        formatDate(entry.modified),
+                        style = TextStyle(
+                            color = if (isSelected) colors.onSelection else colors.muted,
+                            fontSize = 12.sp,
+                        ),
+                        modifier = Modifier.width(120.dp),
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun QueuePanel(tasks: List<TransferTaskUi>) {
+private fun QueuePanel(tasks: List<TaskUi>) {
     val colors = LocalCommanderColors.current
     Column(
         modifier = Modifier.fillMaxWidth()
@@ -410,13 +548,20 @@ private fun QueuePanel(tasks: List<TransferTaskUi>) {
             style = TextStyle(color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.Bold),
         )
         Spacer(Modifier.height(4.dp))
-        tasks.forEach { task ->
+        if (tasks.isEmpty()) {
+            BasicText(
+                "佇列是空的，選檔案按 F5 加入",
+                style = TextStyle(color = colors.muted, fontSize = 11.sp),
+            )
+        }
+        tasks.takeLast(6).forEach { task ->
+            val percent = task.percent
             Row(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    BasicText(task.title, style = TextStyle(color = colors.ink, fontSize = 12.sp))
+                    BasicText(task.kind.title(), style = TextStyle(color = colors.ink, fontSize = 12.sp))
                     Spacer(Modifier.height(2.dp))
                     Box(
                         modifier = Modifier.fillMaxWidth().height(10.dp)
@@ -425,16 +570,22 @@ private fun QueuePanel(tasks: List<TransferTaskUi>) {
                     ) {
                         Box(
                             modifier = Modifier.fillMaxHeight()
-                                .fillMaxWidth(task.progress.coerceIn(0f, 1f))
+                                .fillMaxWidth((percent ?: 0f).coerceIn(0f, 1f))
                                 .background(colors.progress, RoundedCornerShape(5.dp)),
                         )
                     }
                 }
                 Spacer(Modifier.width(8.dp))
                 BasicText(
-                    task.status,
+                    when {
+                        task.status is TaskStatusUi.Running && percent != null ->
+                            "${(percent * 100).toInt()}%"
+                        task.status is TaskStatusUi.Running ->
+                            "${task.transferred} bytes"
+                        else -> task.status.label()
+                    },
                     style = TextStyle(color = colors.muted, fontSize = 11.sp),
-                    modifier = Modifier.width(110.dp),
+                    modifier = Modifier.width(160.dp),
                 )
             }
         }
@@ -442,7 +593,7 @@ private fun QueuePanel(tasks: List<TransferTaskUi>) {
 }
 
 @Composable
-private fun FKeyBar() {
+private fun FKeyBar(onCopy: () -> Unit) {
     val colors = LocalCommanderColors.current
     val keys = listOf("F3 檢視", "F4 編輯", "F5 複製", "F6 移動", "F7 新資料夾", "F8 刪除")
     Row(modifier = Modifier.fillMaxWidth()) {
@@ -453,6 +604,7 @@ private fun FKeyBar() {
                     .padding(end = if (index == keys.lastIndex) 0.dp else 4.dp)
                     .background(if (hot) colors.accent else colors.button, RoundedCornerShape(4.dp))
                     .border(1.dp, colors.line, RoundedCornerShape(4.dp))
+                    .clickable(enabled = hot) { onCopy() }
                     .padding(vertical = 5.dp),
                 contentAlignment = Alignment.Center,
             ) {
