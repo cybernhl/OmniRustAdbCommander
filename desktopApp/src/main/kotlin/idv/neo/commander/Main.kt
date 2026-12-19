@@ -250,6 +250,44 @@ private fun kotlinListLocalDir(path: String): List<FileEntryUi> {
         )
 }
 
+/**
+ * native 不可用時的本機傳輸 fallback：本機對本機複製/移動不依賴
+ * commander-core，java.io.File 直接做（檔案 copyTo 覆蓋、資料夾遞迴
+ * 合併複製、移動成功後刪來源）。失敗丟例外，訊息給狀態列顯示。
+ */
+private fun kotlinCopyLocal(src: File, dstDir: File, move: Boolean) {
+    if (!src.exists()) throw IllegalStateException("來源不存在：${src.path}")
+    if (!dstDir.isDirectory) throw IllegalStateException("目的不是資料夾：${dstDir.path}")
+    val dst = File(dstDir, src.name)
+    val srcCanon = src.canonicalFile
+    val dstCanon = dst.canonicalFile
+    if (srcCanon == dstCanon) throw IllegalStateException("來源與目的相同：${src.path}")
+    if (src.isDirectory && dstCanon.path.startsWith(srcCanon.path + File.separator)) {
+        throw IllegalStateException("不能把資料夾複製到自己裡面：${src.path}")
+    }
+    // 同磁碟移動先試 rename（快），失敗或目的已存在就走複製+刪除。
+    if (move && !dst.exists() && src.renameTo(dst)) return
+    copyRecursivelyLocal(src, dst)
+    if (move && !src.deleteRecursively()) {
+        throw IllegalStateException("已複製到 ${dst.path}，但刪除來源失敗：${src.path}")
+    }
+}
+
+private fun copyRecursivelyLocal(src: File, dst: File) {
+    if (src.isDirectory) {
+        if (!dst.exists() && !dst.mkdirs()) {
+            throw IllegalStateException("無法建立目的資料夾：${dst.path}")
+        }
+        val children = src.listFiles()
+            ?: throw IllegalStateException("無法讀取來源資料夾：${src.path}")
+        for (child in children) {
+            copyRecursivelyLocal(child, File(dst, child.name))
+        }
+    } else {
+        src.copyTo(dst, overwrite = true)
+    }
+}
+
 /** 拖放幾何：root 與兩窗格在 window 座標系的位置（plain holder，不觸發重組）。 */
 private class Geometry {
     var rootPos: Offset = Offset.Zero
@@ -277,7 +315,7 @@ private fun CommanderApp(
     var status by remember {
         mutableStateOf(
             nativeError?.let {
-                "native core 載入失敗（ADB/傳輸不可用，本機磁碟可正常瀏覽）：${it.message}"
+                "native core 載入失敗（ADB 不可用，本機瀏覽與傳輸照常）：${it.message}"
             } ?: "就緒"
         )
     }
@@ -416,13 +454,43 @@ private fun CommanderApp(
     }
 
     fun enqueueTransfer(fromIndex: Int, names: List<String>, move: Boolean) {
-        val c = client ?: run { status = "native core 未載入，無法傳輸：${nativeError?.message}"; return }
         if (names.isEmpty()) {
             status = "先選檔案或資料夾再按 ${if (move) "F6" else "F5"}"
             return
         }
         val srcLocation = pane(fromIndex).location
         val dstLocation = pane(1 - fromIndex).location
+        val c = client
+        if (c == null) {
+            // 本機對本機不依賴 native：Kotlin 直接複製/移動（拖放與
+            // F5/F6 共用這條）。牽涉 ADB 才需要 native core。
+            if (srcLocation.endpoint !is Endpoint.Local ||
+                dstLocation.endpoint !is Endpoint.Local
+            ) {
+                status = "ADB 傳輸需要 native core，但載入失敗：${nativeError?.message}"
+                return
+            }
+            status = "${if (move) "移動" else "複製"}中：${names.size} 個項目 → ${dstLocation.display()}"
+            scope.launch {
+                val failure = withContext(Dispatchers.IO) {
+                    var error: String? = null
+                    for (name in names) {
+                        runCatching {
+                            kotlinCopyLocal(
+                                File(srcLocation.path, name),
+                                File(dstLocation.path),
+                                move,
+                            )
+                        }.onFailure { error = "${name}：${it.message}" }
+                    }
+                    error
+                }
+                status = failure?.let { "${if (move) "移動" else "複製"}失敗：$it" }
+                    ?: "已${if (move) "移動" else "複製"}：${names.size} 個項目 → ${dstLocation.display()}"
+                reload(0); reload(1)
+            }
+            return
+        }
         scope.launch {
             var taskCount = 0
             var failure: String? = null
@@ -443,7 +511,6 @@ private fun CommanderApp(
     }
 
     fun confirmMkdir() {
-        val c = client ?: run { status = "native core 未載入，無法建立資料夾：${nativeError?.message}"; showMkdir = false; return }
         val name = mkdirName.trim()
         if (name.isEmpty() || name.contains('/') || name.contains('\\')) {
             status = "資料夾名稱不合法：$name"
@@ -451,6 +518,26 @@ private fun CommanderApp(
         }
         val target = pane(activePane)
         showMkdir = false
+        val c = client
+        if (c == null) {
+            if (target.location.endpoint !is Endpoint.Local) {
+                status = "ADB 建立資料夾需要 native core，但載入失敗：${nativeError?.message}"
+                return
+            }
+            scope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val dir = File(target.location.path, name)
+                        if (dir.exists()) throw IllegalStateException("已存在：${dir.path}")
+                        if (!dir.mkdirs()) throw IllegalStateException("無法建立：${dir.path}")
+                    }
+                }
+                result
+                    .onSuccess { status = "已建立資料夾：$name"; reload(activePane) }
+                    .onFailure { status = "建立資料夾失敗：${it.message}" }
+            }
+            return
+        }
         scope.launch {
             c.mkdir(target.location.join(name))
                 .onSuccess { status = "已建立資料夾：$name"; reload(activePane) }
@@ -459,11 +546,33 @@ private fun CommanderApp(
     }
 
     fun confirmDelete() {
-        val c = client ?: run { status = "native core 未載入，無法刪除：${nativeError?.message}"; showDelete = false; return }
         val target = pane(activePane)
         val names = target.selectedEntries().map { it.name }
         val base = target.location
         showDelete = false
+        val c = client
+        if (c == null) {
+            if (base.endpoint !is Endpoint.Local) {
+                status = "ADB 刪除需要 native core，但載入失敗：${nativeError?.message}"
+                return
+            }
+            scope.launch {
+                val failure = withContext(Dispatchers.IO) {
+                    var error: String? = null
+                    for (name in names) {
+                        val file = File(base.path, name)
+                        if (!file.deleteRecursively()) {
+                            error = "無法刪除：${file.path}"
+                        }
+                    }
+                    error
+                }
+                status = failure?.let { "刪除失敗：$it" }
+                    ?: "已刪除：${names.size} 個項目"
+                reload(activePane)
+            }
+            return
+        }
         scope.launch {
             var failure: String? = null
             for (name in names) {
