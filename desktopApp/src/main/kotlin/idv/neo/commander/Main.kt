@@ -3,6 +3,8 @@ package idv.neo.commander
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,16 +13,19 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,15 +35,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Window
@@ -46,7 +62,9 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import java.text.SimpleDateFormat
 import java.util.Date
+import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
+
 
 // ---------------------------------------------------------------------------
 // Theme：三套配色，之後加新配色只要多一組 CommanderColors。
@@ -123,26 +141,54 @@ val LocalCommanderColors = staticCompositionLocalOf { TcClassicColors }
 
 // ---------------------------------------------------------------------------
 // 入口：接 commander-core（JNI）。native 載入失敗不 crash，顯示錯誤狀態。
+// 快捷鍵在 Window 層攔截，實際動作由 CommanderApp 經 WindowActions 註冊；
+// Ctrl/Shift 狀態也在這層追蹤，供多選點選與拖放判斷（clickable 不給修飾鍵）。
 // ---------------------------------------------------------------------------
+
+private class WindowActions {
+    var copy: () -> Unit = {}
+    var move: () -> Unit = {}
+    var mkdir: () -> Unit = {}
+    var delete: () -> Unit = {}
+    var reload: () -> Unit = {}
+    var selectAll: () -> Unit = {}
+    var dialogOpen: () -> Boolean = { false }
+}
+
+private data class Modifiers(val ctrl: Boolean, val shift: Boolean)
 
 fun main() = application {
     val windowState = rememberWindowState(size = DpSize(1280.dp, 860.dp))
-    var copyAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-    var reloadAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val actions = remember { WindowActions() }
+    var ctrlDown by remember { mutableStateOf(false) }
+    var shiftDown by remember { mutableStateOf(false) }
     Window(
         onCloseRequest = ::exitApplication,
         title = "OmniCommander",
         state = windowState,
         onPreviewKeyEvent = { event ->
-            when {
-                event.type == KeyEventType.KeyDown && event.key == Key.F5 -> {
-                    copyAction?.invoke(); true
+            when (event.key) {
+                Key.CtrlLeft, Key.CtrlRight -> {
+                    ctrlDown = event.type == KeyEventType.KeyDown; false
                 }
-                event.type == KeyEventType.KeyDown && event.isCtrlPressed &&
-                    event.key == Key.R -> {
-                    reloadAction?.invoke(); true
+                Key.ShiftLeft, Key.ShiftRight -> {
+                    shiftDown = event.type == KeyEventType.KeyDown; false
                 }
-                else -> false
+                else -> {
+                    if (event.type != KeyEventType.KeyDown || actions.dialogOpen()) {
+                        // 對話框開著時全域快捷鍵不攔截，讓輸入框收到按鍵；
+                        // Enter/Esc 由對話框自己的 onPreviewKeyEvent 處理。
+                        false
+                    } else when {
+                        event.key == Key.F5 -> { actions.copy(); true }
+                        event.key == Key.F6 -> { actions.move(); true }
+                        event.key == Key.F7 -> { actions.mkdir(); true }
+                        event.key == Key.F8 -> { actions.delete(); true }
+                        event.isCtrlPressed && event.key == Key.R -> { actions.reload(); true }
+                        event.isCtrlPressed && event.key == Key.A -> { actions.selectAll(); true }
+                        else -> false
+                    }
+                }
             }
         },
     ) {
@@ -150,10 +196,8 @@ fun main() = application {
         CompositionLocalProvider(LocalCommanderColors provides theme) {
             CommanderApp(
                 onThemeChange = { theme = it },
-                registerActions = { copy, reload ->
-                    copyAction = copy
-                    reloadAction = reload
-                },
+                actions = actions,
+                modifiers = { Modifiers(ctrlDown, shiftDown) },
             )
         }
     }
@@ -162,13 +206,23 @@ fun main() = application {
 private class PaneState(initial: Location) {
     var location by mutableStateOf(initial)
     var files by mutableStateOf<List<FileEntryUi>>(emptyList())
-    var selected by mutableStateOf<String?>(null)
+    var selected by mutableStateOf<Set<String>>(emptySet())
+    var anchorIndex: Int? = null
+
+    fun selectedEntries(): List<FileEntryUi> = files.filter { it.name in selected }
+}
+
+/** 拖放幾何：root 與兩窗格在 window 座標系的位置（plain holder，不觸發重組）。 */
+private class Geometry {
+    var rootPos: Offset = Offset.Zero
+    val paneBounds = arrayOfNulls<Rect>(2)
 }
 
 @Composable
 private fun CommanderApp(
     onThemeChange: (CommanderColors) -> Unit,
-    registerActions: (copy: () -> Unit, reload: () -> Unit) -> Unit,
+    actions: WindowActions,
+    modifiers: () -> Modifiers,
 ) {
     val colors = LocalCommanderColors.current
     val scope = rememberCoroutineScope()
@@ -200,6 +254,17 @@ private fun CommanderApp(
     var rightTouched by remember { mutableStateOf(false) }
     var activePane by remember { mutableStateOf(0) }
 
+    var showMkdir by remember { mutableStateOf(false) }
+    var mkdirName by remember { mutableStateOf("") }
+    var showDelete by remember { mutableStateOf(false) }
+
+    // 拖放狀態：來源窗格、拖的項目名、游標 window 座標、是否懸停目標窗格。
+    val geometry = remember { Geometry() }
+    var dragFrom by remember { mutableStateOf<Int?>(null) }
+    var dragNames by remember { mutableStateOf<List<String>>(emptyList()) }
+    var dragPos by remember { mutableStateOf(Offset.Zero) }
+    var dropHover by remember { mutableStateOf(false) }
+
     fun pane(index: Int) = if (index == 0) left else right
 
     fun reload(index: Int) {
@@ -207,7 +272,12 @@ private fun CommanderApp(
         val target = pane(index)
         scope.launch {
             c.listDir(target.location)
-                .onSuccess { target.files = it }
+                .onSuccess { entries ->
+                    target.files = entries
+                    val names = entries.mapTo(HashSet()) { it.name }
+                    target.selected = target.selected intersect names
+                    if (target.selected.isEmpty()) target.anchorIndex = null
+                }
                 .onFailure {
                     target.files = emptyList()
                     status = "讀取 ${target.location.display()} 失敗：${it.message}"
@@ -227,20 +297,115 @@ private fun CommanderApp(
     fun navigate(index: Int, location: Location) {
         if (index == 1) rightTouched = true
         pane(index).location = location
-        pane(index).selected = null
+        pane(index).selected = emptySet()
+        pane(index).anchorIndex = null
         reload(index)
     }
 
-    fun copySelected() {
-        val c = client ?: run { status = "native core 未載入，無法傳輸"; return }
-        val srcPane = pane(activePane)
-        val dstPane = pane(1 - activePane)
-        val name = srcPane.selected ?: run { status = "先選一個檔案或資料夾再按 F5"; return }
-        scope.launch {
-            c.enqueueCopy(srcPane.location.join(name), dstPane.location)
-                .onSuccess { status = "已加入佇列：$name → ${dstPane.location.display()}（${it.size} 個任務）" }
-                .onFailure { status = "加入佇列失敗：${it.message}" }
+    fun select(index: Int, entryIndex: Int, entry: FileEntryUi, ctrl: Boolean, shift: Boolean) {
+        val target = pane(index)
+        when {
+            shift && target.anchorIndex != null -> {
+                val anchor = target.anchorIndex!!
+                val range = minOf(anchor, entryIndex)..maxOf(anchor, entryIndex)
+                target.selected = range.mapNotNull { target.files.getOrNull(it)?.name }.toSet()
+            }
+            ctrl -> {
+                target.selected =
+                    if (entry.name in target.selected) target.selected - entry.name
+                    else target.selected + entry.name
+                target.anchorIndex = entryIndex
+            }
+            else -> {
+                target.selected = setOf(entry.name)
+                target.anchorIndex = entryIndex
+            }
         }
+    }
+
+    fun selectAll() {
+        val target = pane(activePane)
+        target.selected = target.files.mapTo(HashSet()) { it.name }
+        target.anchorIndex = 0
+        status = "已選 ${target.selected.size} 個項目"
+    }
+
+    fun enqueueTransfer(fromIndex: Int, names: List<String>, move: Boolean) {
+        val c = client ?: run { status = "native core 未載入，無法傳輸"; return }
+        if (names.isEmpty()) {
+            status = "先選檔案或資料夾再按 ${if (move) "F6" else "F5"}"
+            return
+        }
+        val srcLocation = pane(fromIndex).location
+        val dstLocation = pane(1 - fromIndex).location
+        scope.launch {
+            var taskCount = 0
+            var failure: String? = null
+            for (name in names) {
+                val result = if (move) {
+                    c.enqueueMove(srcLocation.join(name), dstLocation)
+                } else {
+                    c.enqueueCopy(srcLocation.join(name), dstLocation)
+                }
+                result
+                    .onSuccess { taskCount += it.size }
+                    .onFailure { failure = it.message }
+            }
+            status = failure?.let { "加入佇列失敗：$it" }
+                ?: "已加入佇列：${names.size} 個項目${if (move) "（移動）" else ""} → " +
+                "${dstLocation.display()}（$taskCount 個任務）"
+        }
+    }
+
+    fun confirmMkdir() {
+        val c = client ?: run { status = "native core 未載入"; showMkdir = false; return }
+        val name = mkdirName.trim()
+        if (name.isEmpty() || name.contains('/') || name.contains('\\')) {
+            status = "資料夾名稱不合法：$name"
+            return
+        }
+        val target = pane(activePane)
+        showMkdir = false
+        scope.launch {
+            c.mkdir(target.location.join(name))
+                .onSuccess { status = "已建立資料夾：$name"; reload(activePane) }
+                .onFailure { status = "建立資料夾失敗：${it.message}" }
+        }
+    }
+
+    fun confirmDelete() {
+        val c = client ?: run { status = "native core 未載入"; showDelete = false; return }
+        val target = pane(activePane)
+        val names = target.selectedEntries().map { it.name }
+        val base = target.location
+        showDelete = false
+        scope.launch {
+            var failure: String? = null
+            for (name in names) {
+                c.delete(base.join(name)).onFailure { failure = it.message }
+            }
+            status = failure?.let { "刪除失敗：$it" }
+                ?: "已加入刪除佇列：${names.size} 個項目"
+        }
+    }
+
+    fun requestDelete() {
+        if (pane(activePane).selected.isEmpty()) {
+            status = "先選檔案或資料夾再按 F8"
+        } else {
+            showDelete = true
+        }
+    }
+
+    // 每次重組都把最新 lambda 註冊給 Window 層，避免捕捉到舊狀態。
+    SideEffect {
+        actions.copy = { enqueueTransfer(activePane, pane(activePane).selectedEntries().map { it.name }, move = false) }
+        actions.move = { enqueueTransfer(activePane, pane(activePane).selectedEntries().map { it.name }, move = true) }
+        actions.mkdir = { mkdirName = ""; showMkdir = true }
+        actions.delete = { requestDelete() }
+        actions.reload = { reloadAll() }
+        actions.selectAll = { selectAll() }
+        actions.dialogOpen = { showMkdir || showDelete }
     }
 
     LaunchedEffect(client) {
@@ -257,7 +422,7 @@ private fun CommanderApp(
             reload(1)
         }
     }
-    // 任務完成後刷新兩邊列表。
+    // 任務完成後刷新兩邊列表（刪除/移動也走這條）。
     LaunchedEffect(client) {
         client?.events?.collect { event ->
             if (event is CoreEvent.TaskFinished) {
@@ -268,63 +433,147 @@ private fun CommanderApp(
             }
         }
     }
-    LaunchedEffect(Unit) {
-        registerActions({ copySelected() }, { reloadAll() })
-    }
 
-    Column(
-        modifier = Modifier.fillMaxSize().background(colors.bg).padding(6.dp),
+    Box(
+        modifier = Modifier.fillMaxSize().background(colors.bg)
+            .onGloballyPositioned { geometry.rootPos = it.positionInWindow() },
     ) {
-        DriveBar(
-            devices = devices,
-            onThemeChange = onThemeChange,
-            onHome = { navigate(activePane, Location.home()) },
-            onDevice = { device -> navigate(activePane, Location.adb(device.serial, "/sdcard")) },
-            onRefresh = { reloadAll() },
-            onRestartAdb = {
-                val c = client ?: run { status = "native core 未載入"; return@DriveBar }
-                scope.launch {
-                    status = "重啟 ADB server 中…"
-                    c.restartAdb()
-                        .onSuccess { status = "ADB server 已重啟"; reloadAll() }
-                        .onFailure { status = "重啟 ADB server 失敗：${it.message}" }
-                }
-            },
-        )
-        Spacer(Modifier.height(6.dp))
-        Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            FilePane(
-                state = left,
-                active = activePane == 0,
-                modifier = Modifier.weight(1f).fillMaxHeight(),
-                onActivate = { activePane = 0 },
-                onNavigate = { navigate(0, it) },
+        Column(modifier = Modifier.fillMaxSize().padding(6.dp)) {
+            DriveBar(
+                devices = devices,
+                onThemeChange = onThemeChange,
+                onHome = { navigate(activePane, Location.home()) },
+                onDevice = { device -> navigate(activePane, Location.adb(device.serial, "/sdcard")) },
+                onRefresh = { reloadAll() },
+                onRestartAdb = {
+                    val c = client ?: run { status = "native core 未載入"; return@DriveBar }
+                    scope.launch {
+                        status = "重啟 ADB server 中…"
+                        c.restartAdb()
+                            .onSuccess { status = "ADB server 已重啟"; reloadAll() }
+                            .onFailure { status = "重啟 ADB server 失敗：${it.message}" }
+                    }
+                },
             )
-            Spacer(Modifier.width(6.dp))
-            FilePane(
-                state = right,
-                active = activePane == 1,
-                modifier = Modifier.weight(1f).fillMaxHeight(),
-                onActivate = { activePane = 1 },
-                onNavigate = { navigate(1, it) },
+            Spacer(Modifier.height(6.dp))
+            Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                for (index in 0..1) {
+                    if (index == 1) Spacer(Modifier.width(6.dp))
+                    FilePane(
+                        state = pane(index),
+                        active = activePane == index,
+                        dropHighlighted = dragFrom != null && dragFrom != index && dropHover,
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        modifiers = modifiers,
+                        onActivate = { activePane = index },
+                        onNavigate = { navigate(index, it) },
+                        onSelect = { entryIndex, entry, ctrl, shift ->
+                            select(index, entryIndex, entry, ctrl, shift)
+                        },
+                        onBounds = { geometry.paneBounds[index] = it },
+                        onDragStart = { entry, windowPos ->
+                            activePane = index
+                            val target = pane(index)
+                            if (entry.name !in target.selected) {
+                                target.selected = setOf(entry.name)
+                                target.anchorIndex =
+                                    target.files.indexOfFirst { it.name == entry.name }
+                            }
+                            dragFrom = index
+                            dragNames = target.selectedEntries().map { it.name }
+                            dragPos = windowPos
+                            dropHover = false
+                        },
+                        onDrag = { delta ->
+                            dragPos += delta
+                            val from = dragFrom
+                            dropHover = from != null &&
+                                geometry.paneBounds[1 - from]?.contains(dragPos) == true
+                        },
+                        onDragEnd = {
+                            val from = dragFrom
+                            val names = dragNames
+                            val hover = dropHover
+                            dragFrom = null
+                            dragNames = emptyList()
+                            dropHover = false
+                            if (from != null && hover && names.isNotEmpty()) {
+                                // 放開時按住 Shift = 移動，否則複製。
+                                enqueueTransfer(from, names, move = modifiers().shift)
+                            }
+                        },
+                        onDragCancel = {
+                            dragFrom = null
+                            dragNames = emptyList()
+                            dropHover = false
+                        },
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            QueuePanel(tasks)
+            Spacer(Modifier.height(6.dp))
+            FKeyBar(
+                onCopy = { actions.copy() },
+                onMove = { actions.move() },
+                onMkdir = { actions.mkdir() },
+                onDelete = { actions.delete() },
+            )
+            Spacer(Modifier.height(4.dp))
+            BasicText(
+                status,
+                style = TextStyle(color = colors.muted, fontSize = 11.sp),
+                modifier = Modifier.fillMaxWidth()
+                    .background(colors.header, RoundedCornerShape(4.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
-        Spacer(Modifier.height(6.dp))
-        QueuePanel(tasks)
-        Spacer(Modifier.height(6.dp))
-        FKeyBar(onCopy = { copySelected() })
-        Spacer(Modifier.height(4.dp))
-        BasicText(
-            status,
-            style = TextStyle(color = colors.muted, fontSize = 11.sp),
-            modifier = Modifier.fillMaxWidth()
-                .background(colors.header, RoundedCornerShape(4.dp))
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-        )
+
+        if (showMkdir) {
+            MkdirDialog(
+                location = pane(activePane).location,
+                name = mkdirName,
+                onNameChange = { mkdirName = it },
+                onConfirm = { confirmMkdir() },
+                onCancel = { showMkdir = false },
+            )
+        }
+        if (showDelete) {
+            DeleteDialog(
+                names = pane(activePane).selectedEntries().map { it.name },
+                onConfirm = { confirmDelete() },
+                onCancel = { showDelete = false },
+            )
+        }
+
+        // 拖曳 ghost：跟著游標的浮層，顯示拖的項目數（Shift 時標移動）。
+        if (dragFrom != null && dragNames.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .offset {
+                        IntOffset(
+                            (dragPos.x - geometry.rootPos.x + 14f).roundToInt(),
+                            (dragPos.y - geometry.rootPos.y + 14f).roundToInt(),
+                        )
+                    }
+                    .background(colors.accent, RoundedCornerShape(4.dp))
+                    .border(1.dp, colors.line, RoundedCornerShape(4.dp))
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                BasicText(
+                    "${dragNames.size} 個項目" + if (modifiers().shift) "（移動）" else "",
+                    style = TextStyle(
+                        color = colors.onAccent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                )
+            }
+        }
     }
 }
 
-// ---------------------------------------------------------------------------
+
 // 元件
 // ---------------------------------------------------------------------------
 
@@ -412,50 +661,86 @@ private fun formatSize(entry: FileEntryUi): String {
 private fun formatDate(modified: Long?): String =
     modified?.let { SimpleDateFormat("yyyy-MM-dd HH:mm").format(Date(it * 1000)) } ?: ""
 
+
 @Composable
 private fun FilePane(
     state: PaneState,
     active: Boolean,
+    dropHighlighted: Boolean,
     modifier: Modifier = Modifier,
+    modifiers: () -> Modifiers,
     onActivate: () -> Unit,
     onNavigate: (Location) -> Unit,
+    onSelect: (index: Int, entry: FileEntryUi, ctrl: Boolean, shift: Boolean) -> Unit,
+    onBounds: (Rect) -> Unit,
+    onDragStart: (entry: FileEntryUi, windowPos: Offset) -> Unit,
+    onDrag: (delta: Offset) -> Unit,
+    onDragEnd: () -> Unit,
+    onDragCancel: () -> Unit,
 ) {
     val colors = LocalCommanderColors.current
     var lastClickName by remember { mutableStateOf<String?>(null) }
     var lastClickTime by remember { mutableStateOf(0L) }
+    // 每列在 window 座標系的位置，拖曳起點換算用（plain map，不觸發重組）。
+    val rowPositions = remember { HashMap<String, Offset>() }
 
-    fun onRowClick(entry: FileEntryUi) {
+    fun onRowClick(index: Int, entry: FileEntryUi) {
         onActivate()
+        val mods = modifiers()
         val now = System.currentTimeMillis()
         val isDouble = lastClickName == entry.name && now - lastClickTime < 400
         lastClickName = entry.name
         lastClickTime = now
-        if (isDouble && entry.isDir) {
+        if (isDouble && entry.isDir && !mods.ctrl && !mods.shift) {
             onNavigate(state.location.join(entry.name))
         } else {
-            state.selected = entry.name
+            onSelect(index, entry, mods.ctrl, mods.shift)
         }
     }
 
+    val selectedEntries = state.selectedEntries()
     Column(
         modifier = modifier
             .background(colors.pane, RoundedCornerShape(4.dp))
-            .border(1.dp, colors.line, RoundedCornerShape(4.dp))
+            .border(
+                if (dropHighlighted) 2.dp else 1.dp,
+                if (dropHighlighted) colors.accent else colors.line,
+                RoundedCornerShape(4.dp),
+            )
+            .onGloballyPositioned { onBounds(it.boundsInWindow()) }
             .clickable { onActivate() },
     ) {
-        Box(
+        Row(
             modifier = Modifier.fillMaxWidth()
-                .background(if (active) colors.accent else colors.header)
+                .background(
+                    when {
+                        dropHighlighted -> colors.progress
+                        active -> colors.accent
+                        else -> colors.header
+                    }
+                )
                 .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             BasicText(
                 state.location.display(),
                 style = TextStyle(
-                    color = if (active) colors.onAccent else colors.ink,
+                    color = if (active || dropHighlighted) colors.onAccent else colors.ink,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                 ),
+                modifier = Modifier.weight(1f),
             )
+            if (selectedEntries.isNotEmpty()) {
+                BasicText(
+                    "已選 ${selectedEntries.size} 個 · " +
+                        formatBytes(selectedEntries.sumOf { if (it.isDir) 0L else it.size }),
+                    style = TextStyle(
+                        color = if (active || dropHighlighted) colors.onAccent else colors.muted,
+                        fontSize = 11.sp,
+                    ),
+                )
+            }
         }
         Row(
             modifier = Modifier.fillMaxWidth()
@@ -491,12 +776,29 @@ private fun FilePane(
                     }
                 }
             }
-            itemsIndexed(state.files, key = { _, entry -> entry.name }) { _, entry ->
-                val isSelected = entry.name == state.selected
+            itemsIndexed(state.files, key = { _, entry -> entry.name }) { index, entry ->
+                val isSelected = entry.name in state.selected
                 Row(
                     modifier = Modifier.fillMaxWidth()
                         .background(if (isSelected) colors.selection else Color.Transparent)
-                        .clickable { onRowClick(entry) }
+                        .onGloballyPositioned { rowPositions[entry.name] = it.positionInWindow() }
+                        .pointerInput(entry.name) {
+                            detectDragGestures(
+                                onDragStart = { offset ->
+                                    onDragStart(
+                                        entry,
+                                        (rowPositions[entry.name] ?: Offset.Zero) + offset,
+                                    )
+                                },
+                                onDragEnd = { onDragEnd() },
+                                onDragCancel = { onDragCancel() },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    onDrag(dragAmount)
+                                },
+                            )
+                        }
+                        .clickable { onRowClick(index, entry) }
                         .padding(horizontal = 8.dp, vertical = 3.dp),
                 ) {
                     BasicText(
@@ -533,6 +835,15 @@ private fun FilePane(
         }
     }
 }
+
+private fun formatBytes(size: Long): String = when {
+    size < 1024 -> "$size B"
+    size < 1024 * 1024 -> "%.1f KB".format(size / 1024.0)
+    size < 1024L * 1024 * 1024 -> "%.1f MB".format(size / 1048576.0)
+    else -> "%.2f GB".format(size / 1073741824.0)
+}
+
+
 
 @Composable
 private fun QueuePanel(tasks: List<TaskUi>) {
@@ -592,19 +903,31 @@ private fun QueuePanel(tasks: List<TaskUi>) {
     }
 }
 
+
 @Composable
-private fun FKeyBar(onCopy: () -> Unit) {
+private fun FKeyBar(
+    onCopy: () -> Unit,
+    onMove: () -> Unit,
+    onMkdir: () -> Unit,
+    onDelete: () -> Unit,
+) {
     val colors = LocalCommanderColors.current
-    val keys = listOf("F3 檢視", "F4 編輯", "F5 複製", "F6 移動", "F7 新資料夾", "F8 刪除")
+    val keys = listOf(
+        Triple("F3 檢視", false, {}),
+        Triple("F4 編輯", false, {}),
+        Triple("F5 複製", true, onCopy),
+        Triple("F6 移動", true, onMove),
+        Triple("F7 新資料夾", true, onMkdir),
+        Triple("F8 刪除", true, onDelete),
+    )
     Row(modifier = Modifier.fillMaxWidth()) {
-        keys.forEachIndexed { index, label ->
-            val hot = label.startsWith("F5")
+        keys.forEachIndexed { index, (label, hot, action) ->
             Box(
                 modifier = Modifier.weight(1f)
                     .padding(end = if (index == keys.lastIndex) 0.dp else 4.dp)
                     .background(if (hot) colors.accent else colors.button, RoundedCornerShape(4.dp))
                     .border(1.dp, colors.line, RoundedCornerShape(4.dp))
-                    .clickable(enabled = hot) { onCopy() }
+                    .clickable(enabled = hot) { action() }
                     .padding(vertical = 5.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -615,6 +938,173 @@ private fun FKeyBar(onCopy: () -> Unit) {
                         fontSize = 11.sp,
                     ),
                 )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 對話框：自刻、配合 Theme，不用 Material3。Enter 確認、Esc 取消。
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun DialogScrim(onCancel: () -> Unit, content: @Composable () -> Unit) {
+    Box(
+        modifier = Modifier.fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.35f))
+            .clickable { onCancel() },
+        contentAlignment = Alignment.Center,
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun DialogButton(label: String, hot: Boolean, onClick: () -> Unit) {
+    val colors = LocalCommanderColors.current
+    Box(
+        modifier = Modifier
+            .background(if (hot) colors.accent else colors.button, RoundedCornerShape(4.dp))
+            .border(1.dp, colors.line, RoundedCornerShape(4.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        BasicText(
+            label,
+            style = TextStyle(
+                color = if (hot) colors.onAccent else colors.ink,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun MkdirDialog(
+    location: Location,
+    name: String,
+    onNameChange: (String) -> Unit,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val colors = LocalCommanderColors.current
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+    DialogScrim(onCancel = onCancel) {
+        Column(
+            modifier = Modifier.width(420.dp)
+                .background(colors.pane, RoundedCornerShape(6.dp))
+                .border(1.dp, colors.line, RoundedCornerShape(6.dp))
+                .onPreviewKeyEvent { event ->
+                    when {
+                        event.type == KeyEventType.KeyDown &&
+                            (event.key == Key.Enter || event.key == Key.NumPadEnter) -> {
+                            onConfirm(); true
+                        }
+                        event.type == KeyEventType.KeyDown && event.key == Key.Escape -> {
+                            onCancel(); true
+                        }
+                        else -> false
+                    }
+                }
+                .clickable { }
+                .padding(14.dp),
+        ) {
+            BasicText(
+                "新資料夾",
+                style = TextStyle(color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.Bold),
+            )
+            Spacer(Modifier.height(4.dp))
+            BasicText(
+                "建立在 ${location.display()}",
+                style = TextStyle(color = colors.muted, fontSize = 11.sp),
+            )
+            Spacer(Modifier.height(10.dp))
+            BasicTextField(
+                value = name,
+                onValueChange = onNameChange,
+                singleLine = true,
+                textStyle = TextStyle(color = colors.ink, fontSize = 13.sp),
+                cursorBrush = SolidColor(colors.accent),
+                modifier = Modifier.fillMaxWidth()
+                    .background(colors.header, RoundedCornerShape(4.dp))
+                    .border(1.dp, colors.line, RoundedCornerShape(4.dp))
+                    .padding(horizontal = 8.dp, vertical = 7.dp)
+                    .focusRequester(focusRequester),
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Spacer(Modifier.weight(1f))
+                DialogButton("取消 (Esc)", hot = false, onClick = onCancel)
+                Spacer(Modifier.width(6.dp))
+                DialogButton("建立 (Enter)", hot = true, onClick = onConfirm)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeleteDialog(
+    names: List<String>,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val colors = LocalCommanderColors.current
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+    DialogScrim(onCancel = onCancel) {
+        Column(
+            modifier = Modifier.width(420.dp)
+                .background(colors.pane, RoundedCornerShape(6.dp))
+                .border(1.dp, colors.line, RoundedCornerShape(6.dp))
+                .onPreviewKeyEvent { event ->
+                    when {
+                        event.type == KeyEventType.KeyDown &&
+                            (event.key == Key.Enter || event.key == Key.NumPadEnter) -> {
+                            onConfirm(); true
+                        }
+                        event.type == KeyEventType.KeyDown && event.key == Key.Escape -> {
+                            onCancel(); true
+                        }
+                        else -> false
+                    }
+                }
+                .focusRequester(focusRequester)
+                .focusable()
+                .clickable { }
+                .padding(14.dp),
+        ) {
+            BasicText(
+                "刪除 ${names.size} 個項目？",
+                style = TextStyle(color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.Bold),
+            )
+            Spacer(Modifier.height(8.dp))
+            names.take(8).forEach { name ->
+                BasicText(
+                    "• $name",
+                    style = TextStyle(color = colors.ink, fontSize = 12.sp),
+                    modifier = Modifier.padding(vertical = 1.dp),
+                )
+            }
+            if (names.size > 8) {
+                BasicText(
+                    "…共 ${names.size} 個項目",
+                    style = TextStyle(color = colors.muted, fontSize = 11.sp),
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            BasicText(
+                "刪除會進傳輸佇列依序執行。",
+                style = TextStyle(color = colors.muted, fontSize = 11.sp),
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Spacer(Modifier.weight(1f))
+                DialogButton("取消 (Esc)", hot = false, onClick = onCancel)
+                Spacer(Modifier.width(6.dp))
+                DialogButton("刪除 (Enter)", hot = true, onClick = onConfirm)
             }
         }
     }

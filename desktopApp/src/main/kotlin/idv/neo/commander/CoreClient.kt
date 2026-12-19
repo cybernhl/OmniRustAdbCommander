@@ -83,11 +83,15 @@ data class DeviceInfoUi(val serial: String, val state: String)
 
 sealed interface TaskKindUi {
     data class Copy(val src: Location, val dst: Location) : TaskKindUi
+    data class Move(val src: Location, val dst: Location) : TaskKindUi
     data class Mkdir(val dst: Location) : TaskKindUi
+    data class Delete(val target: Location) : TaskKindUi
 
     fun title(): String = when (this) {
         is Copy -> "${src.path.substringAfterLast('/').substringAfterLast('\\')} → ${dst.display()}"
+        is Move -> "移動 ${src.path.substringAfterLast('/').substringAfterLast('\\')} → ${dst.display()}"
         is Mkdir -> "建立資料夾 ${dst.display()}"
+        is Delete -> "刪除 ${target.display()}"
     }
 }
 
@@ -204,8 +208,18 @@ private fun parseTaskKind(element: JsonElement): TaskKindUi {
                 dst = parseLocation(copy.getValue("dst")),
             )
         }
+        obj.containsKey("Move") -> {
+            val move = obj.getValue("Move").jsonObject
+            TaskKindUi.Move(
+                src = parseLocation(move.getValue("src")),
+                dst = parseLocation(move.getValue("dst")),
+            )
+        }
         obj.containsKey("Mkdir") -> TaskKindUi.Mkdir(
             dst = parseLocation(obj.getValue("Mkdir").jsonObject.getValue("dst"))
+        )
+        obj.containsKey("Delete") -> TaskKindUi.Delete(
+            target = parseLocation(obj.getValue("Delete").jsonObject.getValue("target"))
         )
         else -> throw IllegalStateException("無法解析 TaskKind：$element")
     }
@@ -380,6 +394,24 @@ class CoreClient private constructor(private val handle: Long) : AutoCloseable {
                 })
             }
         )
+
+    suspend fun enqueueMove(src: Location, dstDir: Location): Result<List<Long>> =
+        execute(
+            buildJsonObject {
+                put("EnqueueMove", buildJsonObject {
+                    put("src", src.toJson())
+                    put("dst_dir", dstDir.toJson())
+                })
+            }
+        )
+
+    /** 同步建立資料夾（core 直接執行，不進佇列），成功回空陣列。 */
+    suspend fun mkdir(location: Location): Result<List<Long>> =
+        execute(buildJsonObject { put("Mkdir", buildJsonObject { put("location", location.toJson()) }) })
+
+    /** 刪除進佇列（Delete 任務），完成事件觸發 UI 刷新。 */
+    suspend fun delete(location: Location): Result<List<Long>> =
+        execute(buildJsonObject { put("Delete", buildJsonObject { put("location", location.toJson()) }) })
 
     suspend fun cancel(id: Long): Result<List<Long>> =
         execute(buildJsonObject { put("CancelTask", buildJsonObject { put("id", id) }) })
