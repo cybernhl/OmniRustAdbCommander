@@ -7,7 +7,15 @@ commander-core (radb blocking API with per-chunk progress wired to
 TC's ProgressProc, abort included).
 
 Root listing shows `[Refresh devices]` and `[Restart ADB server]`
-virtual actions plus one folder per plugged-in device. Devices only
+virtual actions plus one folder per plugged-in device (unauthorized /
+offline devices are listed with their state). If ADB itself is
+unreachable or no device is plugged in, a `[ADB error: ...]` /
+`[No ADB device detected ...]` entry says so; opening it re-checks.
+If the root does not appear in Network Neighborhood at all, the
+plugin is not registered: `pluginst.inf` must say `file=OmniAdb.wfx`
+(TC adds the `64` itself; `file=OmniAdb.wfx64` copies the files but
+does not register the plugin). Remove any stale OmniAdb entry under
+Configuration > Plugins > File system plugins, then reinstall. Devices only
 appear while plugged in; press Ctrl+R to re-read after plugging.
 The ADB server is started when the plugin loads; an `adb` binary on
 PATH (or ADBUTILS_ADB_PATH) is needed only if the server is not

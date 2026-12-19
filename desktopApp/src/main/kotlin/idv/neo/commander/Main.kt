@@ -51,6 +51,9 @@ import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -379,6 +382,8 @@ private fun CommanderApp(
     var showMkdir by remember { mutableStateOf(false) }
     var mkdirName by remember { mutableStateOf("") }
     var showDelete by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<String?>(null) }
+    var renameText by remember { mutableStateOf("") }
 
     // 拖放狀態：來源窗格、拖的項目名、游標 window 座標、是否懸停目標窗格。
     val geometry = remember { Geometry() }
@@ -483,7 +488,7 @@ private fun CommanderApp(
         status = "已選 ${target.selected.size} 個項目"
     }
 
-    fun enqueueTransfer(fromIndex: Int, names: List<String>, move: Boolean) {
+    fun enqueueTransfer(fromIndex: Int, names: List<String>, move: Boolean, viaQueue: Boolean = false) {
         if (names.isEmpty()) {
             status = "先選檔案或資料夾再按 ${if (move) "F6" else "F5"}"
             return
@@ -535,7 +540,8 @@ private fun CommanderApp(
                     .onFailure { failure = it.message }
             }
             status = failure?.let { "加入佇列失敗：$it" }
-                ?: "已加入佇列：${names.size} 個項目${if (move) "（移動）" else ""} → " +
+                ?: (if (viaQueue) "已添加到傳輸佇列（排在現有任務之後依序傳）：" else "已加入佇列：") +
+                "${names.size} 個項目${if (move) "（移動）" else ""} → " +
                 "${dstLocation.display()}（$taskCount 個任務）"
         }
     }
@@ -621,6 +627,65 @@ private fun CommanderApp(
         }
     }
 
+    fun confirmRename() {
+        val oldName = renameTarget ?: return
+        val newName = renameText.trim()
+        val target = pane(activePane)
+        renameTarget = null
+        if (newName.isEmpty() || newName.contains('/') || newName.contains('\\')) {
+            status = "新名稱不合法：$newName"
+            return
+        }
+        if (newName == oldName) return
+        if (target.location.endpoint !is Endpoint.Local) {
+            // commander-core session 有 rename，但 JNI Command 尚未開出來。
+            status = "ADB 重新命名尚未實作（core 有 rename，JNI command 未接）"
+            return
+        }
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val src = File(target.location.path, oldName)
+                    val dst = File(target.location.path, newName)
+                    if (dst.exists()) throw IllegalStateException("已存在：${dst.path}")
+                    if (!src.renameTo(dst)) throw IllegalStateException("無法重新命名：${src.path}")
+                }
+            }
+            result
+                .onSuccess {
+                    status = "已重新命名：$oldName → $newName"
+                    target.selected = setOf(newName)
+                    reload(activePane)
+                }
+                .onFailure { status = "重新命名失敗：${it.message}" }
+        }
+    }
+
+    /** 右鍵選單動作：names 是右鍵當下選取的項目（多選時全部）。 */
+    fun onContextAction(index: Int, action: ContextAction, names: List<String>) {
+        activePane = index
+        when (action) {
+            ContextAction.Copy -> enqueueTransfer(index, names, move = false)
+            ContextAction.Move -> enqueueTransfer(index, names, move = true)
+            ContextAction.QueueCopy ->
+                enqueueTransfer(index, names, move = false, viaQueue = true)
+            ContextAction.QueueMove ->
+                enqueueTransfer(index, names, move = true, viaQueue = true)
+            ContextAction.Rename -> {
+                val name = names.singleOrNull()
+                if (name == null) {
+                    status = "重新命名一次只能選一個項目"
+                } else {
+                    renameTarget = name
+                    renameText = name
+                }
+            }
+            ContextAction.Delete -> requestDelete()
+            ContextAction.Mkdir -> { mkdirName = ""; showMkdir = true }
+            ContextAction.Reload -> reloadPane(index)
+        }
+    }
+
     // 每次重組都把最新 lambda 註冊給 Window 層，避免捕捉到舊狀態。
     SideEffect {
         actions.copy = { enqueueTransfer(activePane, pane(activePane).selectedEntries().map { it.name }, move = false) }
@@ -629,7 +694,7 @@ private fun CommanderApp(
         actions.delete = { requestDelete() }
         actions.reload = { reloadPane(activePane) }
         actions.selectAll = { selectAll() }
-        actions.dialogOpen = { showMkdir || showDelete || commandFocused }
+        actions.dialogOpen = { showMkdir || showDelete || renameTarget != null || commandFocused }
     }
 
     LaunchedEffect(client) {
@@ -761,6 +826,9 @@ private fun CommanderApp(
                                 enqueueTransfer(from, names, move = modifiers().shift)
                             }
                         },
+                        onContextAction = { action, names ->
+                            onContextAction(index, action, names)
+                        },
                         onDragCancel = {
                             dragFrom = null
                             dragNames = emptyList()
@@ -882,6 +950,15 @@ private fun CommanderApp(
                 onNameChange = { mkdirName = it },
                 onConfirm = { confirmMkdir() },
                 onCancel = { showMkdir = false },
+            )
+        }
+        renameTarget?.let { oldName ->
+            RenameDialog(
+                oldName = oldName,
+                text = renameText,
+                onTextChange = { renameText = it },
+                onConfirm = { confirmRename() },
+                onCancel = { renameTarget = null },
             )
         }
         if (showDelete) {
@@ -1279,6 +1356,71 @@ private fun ColumnDivider() {
     Spacer(Modifier.width(4.dp))
 }
 
+/** 右鍵選單動作（TC 檔案右鍵選單）。 */
+private enum class ContextAction {
+    Copy, Move, QueueCopy, QueueMove, Rename, Delete, Mkdir, Reload
+}
+
+/**
+ * 右鍵（secondary）按下偵測：在 Initial pass 攔截並 consume，
+ * 不干擾左鍵 clickable 與拖放；回報按下位置（相對本元件）。
+ */
+private fun Modifier.onSecondaryClick(onClick: (Offset) -> Unit): Modifier =
+    pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                if (event.type == PointerEventType.Press &&
+                    event.buttons.isSecondaryPressed
+                ) {
+                    event.changes.forEach { it.consume() }
+                    event.changes.firstOrNull()?.let { onClick(it.position) }
+                }
+            }
+        }
+    }
+
+@Composable
+private fun ContextMenuOverlay(
+    offset: IntOffset,
+    items: List<Pair<String, ContextAction?>>,
+    onAction: (ContextAction) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalCommanderColors.current
+    // 點外面關閉：透明全窗格層在選單下，選單自己吃點擊。
+    Box(
+        modifier = Modifier.fillMaxSize()
+            .clickable { onDismiss() }
+            .onSecondaryClick { onDismiss() },
+    )
+    Column(
+        modifier = Modifier.offset { offset }
+            .width(248.dp)
+            .background(colors.pane, RoundedCornerShape(4.dp))
+            .border(1.dp, colors.line, RoundedCornerShape(4.dp))
+            .clickable { }
+            .padding(vertical = 3.dp),
+    ) {
+        items.forEach { (label, action) ->
+            if (action == null) {
+                Box(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 3.dp)
+                        .height(1.dp).background(colors.line)
+                )
+            } else {
+                BasicText(
+                    label,
+                    style = TextStyle(color = colors.ink, fontSize = 12.sp),
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable { onAction(action) }
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun FilePane(
     state: PaneState,
@@ -1298,11 +1440,43 @@ private fun FilePane(
     onDrag: (delta: Offset) -> Unit,
     onDragEnd: () -> Unit,
     onDragCancel: () -> Unit,
+    onContextAction: (ContextAction, List<String>) -> Unit,
 ) {
     val colors = LocalCommanderColors.current
     var lastClickName by remember { mutableStateOf<String?>(null) }
     var lastClickTime by remember { mutableStateOf(0L) }
     val rowPositions = remember { HashMap<String, Offset>() }
+    var paneBounds by remember { mutableStateOf<Rect?>(null) }
+    var listPos by remember { mutableStateOf(Offset.Zero) }
+    // 右鍵選單：開啟位置（窗格內座標）、作用項目、是否空白處選單。
+    var menuPos by remember { mutableStateOf<Offset?>(null) }
+    var menuNames by remember { mutableStateOf<List<String>>(emptyList()) }
+    var menuBlank by remember { mutableStateOf(false) }
+
+    fun openMenu(windowPos: Offset, names: List<String>, blank: Boolean) {
+        val bounds = paneBounds
+        menuPos = if (bounds != null) {
+            // 夾在窗格內，選單約 248x280，避免溢出右下。
+            Offset(
+                (windowPos.x - bounds.left).coerceIn(0f, (bounds.width - 260f).coerceAtLeast(0f)),
+                (windowPos.y - bounds.top).coerceIn(0f, (bounds.height - 290f).coerceAtLeast(0f)),
+            )
+        } else {
+            Offset.Zero
+        }
+        menuNames = names
+        menuBlank = blank
+    }
+
+    fun onRowSecondaryClick(index: Int, entry: FileEntryUi, windowPos: Offset) {
+        onActivate()
+        // TC 行為：右鍵點未選取的先選它；已多選則作用於全部選取。
+        if (entry.name !in state.selected) {
+            state.selected = setOf(entry.name)
+            state.anchorIndex = index
+        }
+        openMenu(windowPos, state.selectedEntries().map { it.name }, blank = false)
+    }
 
     fun onRowClick(index: Int, entry: FileEntryUi) {
         onActivate()
@@ -1319,14 +1493,18 @@ private fun FilePane(
     }
 
     val selectedEntries = state.selectedEntries()
+    Box(modifier = modifier) {
     Column(
-        modifier = modifier
+        modifier = Modifier.fillMaxSize()
             .background(colors.pane)
             .border(
                 if (dropHighlighted) 2.dp else 1.dp,
                 if (dropHighlighted) colors.accent else colors.line,
             )
-            .onGloballyPositioned { onBounds(it.boundsInWindow()) }
+            .onGloballyPositioned {
+                paneBounds = it.boundsInWindow()
+                onBounds(it.boundsInWindow())
+            }
             .clickable { onActivate() },
     ) {
         PaneDriveBar(
@@ -1388,11 +1566,45 @@ private fun FilePane(
             ColumnDivider()
             BasicText("Attr", style = head, modifier = Modifier.width(PaneColumns.attr), maxLines = 1)
         }
-        LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth()
+                .onGloballyPositioned { listPos = it.positionInWindow() }
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            if (event.type == PointerEventType.Press &&
+                                event.buttons.isSecondaryPressed &&
+                                event.changes.none { it.isConsumed }
+                            ) {
+                                onActivate()
+                                val pos = event.changes.firstOrNull()?.position
+                                    ?: Offset.Zero
+                                openMenu(
+                                    listPos + pos,
+                                    emptyList(),
+                                    blank = true,
+                                )
+                            }
+                        }
+                    }
+                },
+        ) {
             state.location.parent()?.let { parent ->
                 item(key = "..") {
                     Row(
                         modifier = Modifier.fillMaxWidth()
+                            .onSecondaryClick { offset ->
+                                onActivate()
+                                openMenu(
+                                    (rowPositions[".."] ?: Offset.Zero) + offset,
+                                    emptyList(),
+                                    blank = true,
+                                )
+                            }
+                            .onGloballyPositioned {
+                                rowPositions[".."] = it.positionInWindow()
+                            }
                             .clickable {
                                 onActivate()
                                 onNavigate(parent)
@@ -1431,6 +1643,13 @@ private fun FilePane(
                     modifier = Modifier.fillMaxWidth()
                         .background(if (isSelected) colors.selection else Color.Transparent)
                         .onGloballyPositioned { rowPositions[entry.name] = it.positionInWindow() }
+                        .onSecondaryClick { offset ->
+                            onRowSecondaryClick(
+                                index,
+                                entry,
+                                (rowPositions[entry.name] ?: Offset.Zero) + offset,
+                            )
+                        }
                         .pointerInput(entry.name) {
                             detectDragGestures(
                                 onDragStart = { offset ->
@@ -1506,6 +1725,39 @@ private fun FilePane(
                 .border(1.dp, colors.line)
                 .padding(horizontal = 4.dp, vertical = 2.dp),
         )
+    }
+    // 右鍵選單 overlay（跟著滑鼠、點外面關閉）。
+    menuPos?.let { pos ->
+        val count = menuNames.size
+        val items: List<Pair<String, ContextAction?>> = if (menuBlank) {
+            listOf(
+                "新資料夾 (F7)" to ContextAction.Mkdir,
+                "重新整理 (Ctrl+R)" to ContextAction.Reload,
+            )
+        } else {
+            listOf(
+                "複製到另一窗格 (F5)" to ContextAction.Copy,
+                "移動到另一窗格 (F6)" to ContextAction.Move,
+                "" to null,
+                "添加到傳輸佇列（複製）" to ContextAction.QueueCopy,
+                "添加到傳輸佇列（移動）" to ContextAction.QueueMove,
+                "" to null,
+                "重新命名" to ContextAction.Rename,
+                "新資料夾 (F7)" to ContextAction.Mkdir,
+                "刪除 $count 個項目 (F8)" to ContextAction.Delete,
+            )
+        }
+        ContextMenuOverlay(
+            offset = IntOffset(pos.x.roundToInt(), pos.y.roundToInt()),
+            items = items,
+            onAction = { action ->
+                val names = menuNames
+                menuPos = null
+                onContextAction(action, names)
+            },
+            onDismiss = { menuPos = null },
+        )
+    }
     }
 }
 
@@ -1776,6 +2028,70 @@ private fun MkdirDialog(
                 DialogButton("取消 (Esc)", hot = false, onClick = onCancel)
                 Spacer(Modifier.width(6.dp))
                 DialogButton("建立 (Enter)", hot = true, onClick = onConfirm)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RenameDialog(
+    oldName: String,
+    text: String,
+    onTextChange: (String) -> Unit,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val colors = LocalCommanderColors.current
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+    DialogScrim(onCancel = onCancel) {
+        Column(
+            modifier = Modifier.width(420.dp)
+                .background(colors.pane, RoundedCornerShape(6.dp))
+                .border(1.dp, colors.line, RoundedCornerShape(6.dp))
+                .onPreviewKeyEvent { event ->
+                    when {
+                        event.type == KeyEventType.KeyDown &&
+                            (event.key == Key.Enter || event.key == Key.NumPadEnter) -> {
+                            onConfirm(); true
+                        }
+                        event.type == KeyEventType.KeyDown && event.key == Key.Escape -> {
+                            onCancel(); true
+                        }
+                        else -> false
+                    }
+                }
+                .clickable { }
+                .padding(14.dp),
+        ) {
+            BasicText(
+                "重新命名",
+                style = TextStyle(color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.Bold),
+            )
+            Spacer(Modifier.height(4.dp))
+            BasicText(
+                oldName,
+                style = TextStyle(color = colors.muted, fontSize = 11.sp),
+            )
+            Spacer(Modifier.height(10.dp))
+            BasicTextField(
+                value = text,
+                onValueChange = onTextChange,
+                singleLine = true,
+                textStyle = TextStyle(color = colors.ink, fontSize = 13.sp),
+                cursorBrush = SolidColor(colors.accent),
+                modifier = Modifier.fillMaxWidth()
+                    .background(colors.header, RoundedCornerShape(4.dp))
+                    .border(1.dp, colors.line, RoundedCornerShape(4.dp))
+                    .padding(horizontal = 8.dp, vertical = 7.dp)
+                    .focusRequester(focusRequester),
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Spacer(Modifier.weight(1f))
+                DialogButton("取消 (Esc)", hot = false, onClick = onCancel)
+                Spacer(Modifier.width(6.dp))
+                DialogButton("確定 (Enter)", hot = true, onClick = onConfirm)
             }
         }
     }

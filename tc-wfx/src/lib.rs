@@ -34,6 +34,16 @@ const FS_EXEC_OK: i32 = 0;
 const FS_EXEC_ERROR: i32 = 1;
 const FS_COPYFLAGS_OVERWRITE: i32 = 1;
 const FS_COPYFLAGS_MOVE: i32 = 4;
+// FsGetBackgroundFlags (fsplugin.pas): transfers may run in TC's
+// background queue (F2). Each operation opens a fresh ADB connection,
+// so BG_ASK_USER (separate connection) is not needed.
+const BG_DOWNLOAD: i32 = 1;
+const BG_UPLOAD: i32 = 2;
+// Win32 last-error codes TC checks after FsFindFirst returns
+// INVALID_HANDLE_VALUE (guide): ERROR_NO_MORE_FILES = directory exists
+// but is empty; anything else = directory does not exist.
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_NO_MORE_FILES: u32 = 18;
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
@@ -42,6 +52,8 @@ const INVALID_HANDLE: *mut c_void = -1isize as *mut c_void;
 
 const ACTION_RESTART: &str = "[Restart ADB server]";
 const ACTION_REFRESH: &str = "[Refresh devices]";
+const NO_DEVICE: &str = "[No ADB device detected - plug in, authorize, then Refresh]";
+const ADB_ERROR_PREFIX: &str = "[ADB error: ";
 
 type ProgressProcW = Option<unsafe extern "system" fn(i32, *const u16, *const u16, i32) -> i32>;
 type LogProcW = Option<unsafe extern "system" fn(i32, i32, *const u16)>;
@@ -93,7 +105,7 @@ fn parse_path(path: &str) -> PluginPath {
     if trimmed == ACTION_RESTART {
         return PluginPath::Action(ACTION_RESTART);
     }
-    if trimmed == ACTION_REFRESH {
+    if trimmed == ACTION_REFRESH || trimmed == NO_DEVICE || trimmed.starts_with(ADB_ERROR_PREFIX) {
         return PluginPath::Action(ACTION_REFRESH);
     }
     let mut parts = trimmed.splitn(2, '\\');
@@ -128,14 +140,34 @@ fn list_plugin_dir(path: &str) -> Result<Vec<FileEntry>, i32> {
                 entry(ACTION_REFRESH, false, 0, None),
                 entry(ACTION_RESTART, false, 0, None),
             ];
-            if let Ok(devices) = list_devices() {
-                for device in devices {
-                    let label = if device.state == "device" {
-                        device.serial.clone()
-                    } else {
-                        format!("{} ({})", device.serial, device.state)
-                    };
-                    out.push(entry(&label, true, 0, None));
+            // list_devices() synchronously ensure_adb_server()s first
+            // (commander-core), so a not-yet-started server is not a
+            // reason for an empty root. Surface failures as a visible
+            // entry instead of silently showing no devices: "plugin
+            // loaded but ADB down" must look different from "plugin
+            // not registered at all". All states (unauthorized,
+            // offline, ...) are listed, labelled with their state.
+            match list_devices() {
+                Ok(devices) if devices.is_empty() => {
+                    out.push(entry(NO_DEVICE, false, 0, None));
+                }
+                Ok(devices) => {
+                    for device in devices {
+                        let label = if device.state == "device" {
+                            device.serial.clone()
+                        } else {
+                            format!("{} ({})", device.serial, device.state)
+                        };
+                        out.push(entry(&label, true, 0, None));
+                    }
+                }
+                Err(e) => {
+                    let msg: String =
+                        e.0.chars()
+                            .map(|c| if c == '\\' || c == '/' { ' ' } else { c })
+                            .take(180)
+                            .collect();
+                    out.push(entry(&format!("{ADB_ERROR_PREFIX}{msg}]"), false, 0, None));
                 }
             }
             Ok(out)
@@ -266,6 +298,52 @@ pub extern "system" fn FsInit(
     0
 }
 
+/// ANSI mandatory stubs. The guide lists FsInit/FsFindFirst/FsFindNext/
+/// FsFindClose as mandatory; 64-bit TC calls the W variants, but the ANSI
+/// names must exist for TC's plugin detection. They only report errors.
+#[no_mangle]
+pub extern "system" fn FsFindFirst(_path: *const u8, _find_data: *mut c_void) -> *mut c_void {
+    set_last_error(ERROR_FILE_NOT_FOUND);
+    INVALID_HANDLE
+}
+
+#[no_mangle]
+pub extern "system" fn FsFindNext(_handle: *mut c_void, _find_data: *mut c_void) -> i32 {
+    0
+}
+
+#[repr(C)]
+pub struct FsDefaultParamStruct {
+    size: i32,
+    plugin_interface_version_low: i32,
+    plugin_interface_version_hi: i32,
+    default_ini_name: [u8; 260],
+}
+
+/// Optional per guide; accept and ignore (no ini settings yet). Present
+/// so TC versions that probe it see a well-formed plugin.
+#[no_mangle]
+pub extern "system" fn FsSetDefaultParams(_dps: *const FsDefaultParamStruct) {}
+
+/// Allow TC background transfers / F2 queue for upload and download.
+#[no_mangle]
+pub extern "system" fn FsGetBackgroundFlags() -> i32 {
+    BG_DOWNLOAD | BG_UPLOAD
+}
+
+#[no_mangle]
+pub extern "system" fn FsDisconnectW(_disconnect_root: *const u16) -> i32 {
+    1
+}
+
+#[no_mangle]
+pub extern "system" fn FsStatusInfoW(
+    _remote_dir: *const u16,
+    _info_start_end: i32,
+    _info_operation: i32,
+) {
+}
+
 #[no_mangle]
 pub extern "system" fn FsGetDefRootName(root_name: *mut u8, max_len: i32) {
     let name = b"ADB Devices";
@@ -279,6 +357,16 @@ pub extern "system" fn FsGetDefRootName(root_name: *mut u8, max_len: i32) {
     }
 }
 
+#[cfg(windows)]
+fn set_last_error(code: u32) {
+    extern "system" {
+        fn SetLastError(dw_err_code: u32);
+    }
+    unsafe { SetLastError(code) };
+}
+#[cfg(not(windows))]
+fn set_last_error(_code: u32) {}
+
 struct FindState {
     entries: std::vec::IntoIter<FileEntry>,
 }
@@ -289,8 +377,10 @@ pub extern "system" fn FsFindFirstW(
     find_data: *mut Win32FindDataW,
 ) -> *mut c_void {
     let path = unsafe { from_wide(path) };
-    match list_plugin_dir(&path) {
-        Ok(entries) if !entries.is_empty() => {
+    // Never panic across the FFI boundary into TC.
+    let result = std::panic::catch_unwind(|| list_plugin_dir(&path));
+    match result {
+        Ok(Ok(entries)) if !entries.is_empty() => {
             let mut iter = entries.into_iter();
             let first = iter.next().unwrap();
             if !find_data.is_null() {
@@ -298,7 +388,22 @@ pub extern "system" fn FsFindFirstW(
             }
             Box::into_raw(Box::new(FindState { entries: iter })) as *mut c_void
         }
-        _ => INVALID_HANDLE,
+        Ok(Ok(_empty)) => {
+            // Directory exists but is empty (guide: INVALID_HANDLE_VALUE
+            // + ERROR_NO_MORE_FILES, FindData zeroed).
+            if !find_data.is_null() {
+                unsafe { std::ptr::write_bytes(find_data, 0, 1) };
+            }
+            set_last_error(ERROR_NO_MORE_FILES);
+            INVALID_HANDLE
+        }
+        _ => {
+            if !find_data.is_null() {
+                unsafe { std::ptr::write_bytes(find_data, 0, 1) };
+            }
+            set_last_error(ERROR_FILE_NOT_FOUND);
+            INVALID_HANDLE
+        }
     }
 }
 
@@ -548,6 +653,28 @@ mod tests {
             parse_path("\\[Restart ADB server]"),
             PluginPath::Action(ACTION_RESTART)
         );
+    }
+
+    #[test]
+    fn win32_find_data_w_layout() {
+        // WIN32_FIND_DATAW is 592 bytes; TC allocates it and reads fields
+        // at fixed offsets, so size/alignment must match exactly.
+        assert_eq!(std::mem::size_of::<Win32FindDataW>(), 592);
+        assert_eq!(std::mem::align_of::<Win32FindDataW>(), 4);
+        assert_eq!(std::mem::size_of::<FsDefaultParamStruct>(), 272);
+    }
+
+    #[test]
+    fn root_diagnostics_are_actions() {
+        assert_eq!(
+            parse_path("\\[No ADB device detected - plug in, authorize, then Refresh]"),
+            PluginPath::Action(ACTION_REFRESH)
+        );
+        assert_eq!(
+            parse_path("\\[ADB error: adb not found]"),
+            PluginPath::Action(ACTION_REFRESH)
+        );
+        assert_eq!(parse_path("\\\\"), PluginPath::Root);
     }
 
     #[test]
