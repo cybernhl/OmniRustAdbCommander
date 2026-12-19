@@ -40,28 +40,36 @@ val nativeLibName = when {
 
 val buildNativeCore by tasks.registering(Exec::class) {
     workingDir = rootProject.projectDir
-    commandLine(
-        if (isWindows) "cargo.exe" else "cargo",
-        "build", "-p", "commander-jni", "--release",
-    )
-    doLast {
-        val src = rootProject.layout.projectDirectory
-            .file("target/release/$nativeLibName").asFile
-        val dstDir = nativeDir.get().asFile
-        dstDir.mkdirs()
-        src.copyTo(dstDir.resolve(nativeLibName), overwrite = true)
-        // 打包版（EXE/MSI）從 app resources 目錄載入 DLL，所以也複製一份
-        // 到 appResourcesRootDir/common，package 時會被包進去。
-        val resDir = layout.projectDirectory.dir("resources/common").asFile
-        resDir.mkdirs()
-        src.copyTo(resDir.resolve(nativeLibName), overwrite = true)
-    }
+    executable = if (isWindows) "cargo.exe" else "cargo"
+    args("build", "-p", "commander-jni", "--release")
+}
+
+val copyNativeLibs by tasks.registering(Copy::class) {
+    dependsOn(buildNativeCore)
+    from(rootProject.file("target/release"))
+    include(nativeLibName)
+    into(nativeDir)
+}
+
+val copyResourcesNativeLibs by tasks.registering(Copy::class) {
+    dependsOn(buildNativeCore)
+    from(rootProject.file("target/release"))
+    include(nativeLibName)
+    into(layout.projectDirectory.dir("resources/common"))
+}
+
+tasks.matching { it.name == "prepareAppResources" }.configureEach {
+    dependsOn(copyResourcesNativeLibs)
+}
+
+val prepareNativeLibs by tasks.registering {
+    dependsOn(copyNativeLibs, copyResourcesNativeLibs)
 }
 
 // Compose Desktop 的 run task 是延遲註冊的，configureEach 等它出現再接。
 tasks.withType<JavaExec>().configureEach {
     if (name == "run") {
-        dependsOn(buildNativeCore)
+        dependsOn(prepareNativeLibs)
         systemProperty("commander.native.dir", nativeDir.get().asFile.absolutePath)
     }
 }
@@ -76,7 +84,7 @@ val packagingTasks = setOf(
 )
 tasks.configureEach {
     if (name in packagingTasks) {
-        dependsOn(buildNativeCore)
+        dependsOn(prepareNativeLibs)
     }
 }
 
