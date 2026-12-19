@@ -1185,6 +1185,26 @@ private fun attrText(location: Location, entry: FileEntryUi): String {
     return attrs.ifEmpty { "---" }
 }
 
+/**
+ * 五欄共用欄寬：表頭、[..] 列、檔案列都用同一份定義，保證對齊。
+ * Name 用 weight 吃剩餘寬度（視窗窄時只有它縮），其餘固定寬不擠壓；
+ * 欄間以細分隔線 + 間距分開，Size 右對齊才不會跟 Date 黏在一起。
+ */
+private object PaneColumns {
+    val ext = 56.dp
+    val size = 108.dp
+    val date = 126.dp
+    val attr = 48.dp
+}
+
+@Composable
+private fun ColumnDivider() {
+    val colors = LocalCommanderColors.current
+    Spacer(Modifier.width(4.dp))
+    Box(Modifier.width(1.dp).height(14.dp).background(colors.line))
+    Spacer(Modifier.width(4.dp))
+}
+
 @Composable
 private fun FilePane(
     state: PaneState,
@@ -1281,14 +1301,18 @@ private fun FilePane(
                 .padding(horizontal = 4.dp, vertical = 2.dp),
         ) {
             val head = TextStyle(color = colors.ink, fontSize = 12.sp)
-            BasicText("↑Name", style = head, modifier = Modifier.weight(1f))
-            BasicText("Ext", style = head, modifier = Modifier.width(52.dp))
+            BasicText("↑Name", style = head, modifier = Modifier.weight(1f), maxLines = 1)
+            ColumnDivider()
+            BasicText("Ext", style = head, modifier = Modifier.width(PaneColumns.ext), maxLines = 1)
+            ColumnDivider()
             BasicText(
                 "Size", style = head.copy(textAlign = TextAlign.End),
-                modifier = Modifier.width(96.dp),
+                modifier = Modifier.width(PaneColumns.size), maxLines = 1,
             )
-            BasicText("Date", style = head, modifier = Modifier.width(118.dp))
-            BasicText("Attr", style = head, modifier = Modifier.width(44.dp))
+            ColumnDivider()
+            BasicText("Date", style = head, modifier = Modifier.width(PaneColumns.date), maxLines = 1)
+            ColumnDivider()
+            BasicText("Attr", style = head, modifier = Modifier.width(PaneColumns.attr), maxLines = 1)
         }
         LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
             state.location.parent()?.let { parent ->
@@ -1306,17 +1330,22 @@ private fun FilePane(
                             style = TextStyle(color = colors.ink, fontSize = 12.sp),
                             modifier = Modifier.weight(1f),
                         )
-                        Spacer(Modifier.width(52.dp))
+                        ColumnDivider()
+                        Spacer(Modifier.width(PaneColumns.ext))
+                        ColumnDivider()
                         BasicText(
                             "<DIR>",
                             style = TextStyle(
                                 color = colors.ink, fontSize = 12.sp,
                                 textAlign = TextAlign.End,
                             ),
-                            modifier = Modifier.width(96.dp),
+                            modifier = Modifier.width(PaneColumns.size),
+                            maxLines = 1,
                         )
-                        Spacer(Modifier.width(118.dp))
-                        Spacer(Modifier.width(44.dp))
+                        ColumnDivider()
+                        Spacer(Modifier.width(PaneColumns.date))
+                        ColumnDivider()
+                        Spacer(Modifier.width(PaneColumns.attr))
                     }
                 }
             }
@@ -1351,29 +1380,38 @@ private fun FilePane(
                         if (entry.isDir) "[$baseName]" else baseName,
                         style = TextStyle(color = rowColor, fontSize = 12.sp),
                         modifier = Modifier.weight(1f),
+                        maxLines = 1,
                     )
+                    ColumnDivider()
                     BasicText(
                         ext,
                         style = TextStyle(color = rowColor, fontSize = 12.sp),
-                        modifier = Modifier.width(52.dp),
+                        modifier = Modifier.width(PaneColumns.ext),
+                        maxLines = 1,
                     )
+                    ColumnDivider()
                     BasicText(
                         formatSize(entry),
                         style = TextStyle(
                             color = rowColor, fontSize = 12.sp,
                             textAlign = TextAlign.End,
                         ),
-                        modifier = Modifier.width(96.dp),
+                        modifier = Modifier.width(PaneColumns.size),
+                        maxLines = 1,
                     )
+                    ColumnDivider()
                     BasicText(
                         formatDate(entry.modified),
                         style = TextStyle(color = rowColor, fontSize = 12.sp),
-                        modifier = Modifier.width(118.dp),
+                        modifier = Modifier.width(PaneColumns.date),
+                        maxLines = 1,
                     )
+                    ColumnDivider()
                     BasicText(
                         attrText(state.location, entry),
                         style = TextStyle(color = rowColor, fontSize = 12.sp),
-                        modifier = Modifier.width(44.dp),
+                        modifier = Modifier.width(PaneColumns.attr),
+                        maxLines = 1,
                     )
                 }
             }
