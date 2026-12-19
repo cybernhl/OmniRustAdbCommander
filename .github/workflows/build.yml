@@ -82,3 +82,48 @@ jobs:
         with:
           name: OmniAdb-wfx64
           path: OmniAdb-wfx64.zip
+
+  # 直接產出可執行包：Windows EXE app image / Linux app image / macOS app，
+  # 內含對應平台的 JNI native（dll/so/dylib，由 buildNativeCore 編譯打包）。
+  distributable:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: OmniCommander-windows
+          - os: ubuntu-latest
+            artifact: OmniCommander-linux
+          - os: macos-latest
+            artifact: OmniCommander-macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: create distributable (builds JNI native and packages it)
+        shell: bash
+        run: |
+          set +e
+          ./gradlew :desktopApp:createDistributable --console=plain > gradle-dist.log 2>&1
+          code=$?
+          tail -60 gradle-dist.log
+          if [ $code -ne 0 ]; then
+            grep -E "^e: |error:|What went wrong|FAILED" -A 3 gradle-dist.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit $code
+      - name: verify native library is inside the package
+        shell: bash
+        run: |
+          find desktopApp/build/compose/binaries -name "commander_jni.*" -print
+          test -n "$(find desktopApp/build/compose/binaries -name 'commander_jni.*' -print -quit)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: desktopApp/build/compose/binaries/main/app/
+          if-no-files-found: error
