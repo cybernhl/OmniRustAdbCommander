@@ -16,11 +16,11 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: fmt
-        run: cargo fmt -p commander-core -p commander-cli -p commander-jni -- --check
+        run: cargo fmt -p commander-core -p commander-cli -p commander-jni -p tc-wfx -- --check
       - name: clippy
-        run: cargo clippy -p commander-core -p commander-cli -p commander-jni --all-targets -- -D warnings
+        run: cargo clippy -p commander-core -p commander-cli -p commander-jni -p tc-wfx --all-targets -- -D warnings
       - name: test
-        run: cargo test -p commander-core -p commander-cli -p commander-jni
+        run: cargo test -p commander-core -p commander-cli -p commander-jni -p tc-wfx
 
   compose-desktop:
     runs-on: ubuntu-latest
@@ -55,8 +55,30 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: build native core
-        run: cargo build -p commander-jni --release
+        run: cargo build -p commander-jni -p tc-wfx --release
       - name: run JNI smoke
         run: |
           javac -d /tmp/jni-smoke tools/jni-smoke/idv/neo/commander/NativeCore.java tools/jni-smoke/Main.java
           java -cp /tmp/jni-smoke Main target/release/libcommander_jni.so
+
+  wfx-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build WFX plugin
+        run: cargo build -p tc-wfx --release
+      - name: package plugin zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/omni_adb_wfx.dll dist/OmniAdb.wfx64
+          Copy-Item tc-wfx/pluginst.inf dist/
+          Copy-Item tc-wfx/README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath OmniAdb-wfx64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OmniAdb-wfx64
+          path: OmniAdb-wfx64.zip

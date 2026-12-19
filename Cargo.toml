@@ -9,6 +9,7 @@ members = [
     "commander-core",
     "commander-cli",
     "commander-jni",
+    "tc-wfx",
 ]
 exclude = ["radb"]
 resolver = "2"

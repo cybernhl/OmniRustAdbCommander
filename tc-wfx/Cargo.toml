@@ -1,0 +1,11 @@
+[package]
+name = "tc-wfx"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "omni_adb_wfx"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+commander-core = { path = "../commander-core" }
