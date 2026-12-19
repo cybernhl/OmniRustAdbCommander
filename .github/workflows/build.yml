@@ -1,0 +1,36 @@
+name: build
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  rust-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: fmt
+        run: cargo fmt -p commander-core -p commander-cli -- --check
+      - name: clippy
+        run: cargo clippy -p commander-core -p commander-cli --all-targets -- -D warnings
+      - name: test
+        run: cargo test -p commander-core -p commander-cli
+
+  compose-desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: compile desktopApp
+        run: sh gradlew :desktopApp:compileKotlin --stacktrace
