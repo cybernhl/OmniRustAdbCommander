@@ -77,3 +77,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "OmniRustAdbCommander"
+include(":desktopApp")
