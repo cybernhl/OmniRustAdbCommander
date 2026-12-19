@@ -21,6 +21,11 @@ object NativeCore {
         // 候選路徑把常見相對位置都列上；gradle run 會用系統屬性指定。
         val candidates = buildList {
             System.getProperty("commander.native.dir")?.let { add(File(it, libName)) }
+            // 打包版（EXE/MSI）：DLL 在 app resources 目錄。
+            System.getProperty("compose.application.resources.dir")?.let {
+                add(File(it, libName))
+                add(File(File(it, "common"), libName))
+            }
             add(File("native", libName))
             add(File("desktopApp/build/native", libName))
             add(File("build/native", libName))

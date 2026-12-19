@@ -50,6 +50,11 @@ val buildNativeCore by tasks.registering(Exec::class) {
         val dstDir = nativeDir.get().asFile
         dstDir.mkdirs()
         src.copyTo(dstDir.resolve(nativeLibName), overwrite = true)
+        // 打包版（EXE/MSI）從 app resources 目錄載入 DLL，所以也複製一份
+        // 到 appResourcesRootDir/common，package 時會被包進去。
+        val resDir = layout.projectDirectory.dir("resources/common").asFile
+        resDir.mkdirs()
+        src.copyTo(resDir.resolve(nativeLibName), overwrite = true)
     }
 }
 
@@ -61,12 +66,29 @@ tasks.withType<JavaExec>().configureEach {
     }
 }
 
+// 打包 task 也要先編 native，否則 EXE/MSI 裡沒有 DLL（使用者實測抓到）。
+// 這些 task 同樣延遲註冊，用 configureEach 按名稱接。
+val packagingTasks = setOf(
+    "createDistributable", "createReleaseDistributable",
+    "packageExe", "packageMsi", "packageDmg", "packageDeb",
+    "packageReleaseExe", "packageReleaseMsi", "packageReleaseDmg", "packageReleaseDeb",
+    "runDistributable", "runReleaseDistributable",
+)
+tasks.configureEach {
+    if (name in packagingTasks) {
+        dependsOn(buildNativeCore)
+    }
+}
+
 compose.desktop {
     application {
         mainClass = "idv.neo.commander.MainKt"
 
         nativeDistributions {
-            targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
+            // resources/common 下的 native DLL 會進 app resources 目錄，
+            // runtime 以 compose.application.resources.dir 找它。
+            appResourcesRootDir.set(layout.projectDirectory.dir("resources"))
+            targetFormats(TargetFormat.Exe, TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "OmniCommander"
             packageVersion = "1.0.0"
         }
