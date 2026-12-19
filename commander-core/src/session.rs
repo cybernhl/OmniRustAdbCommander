@@ -25,6 +25,27 @@ impl Session {
     pub fn new() -> (Self, mpsc::Receiver<Event>) {
         let (tx, rx) = mpsc::channel();
         let _ = ensure_adb_server();
+        // Hotplug watcher: poll the ADB server and emit DevicesChanged
+        // when the set changes, so plugging a device in after startup
+        // makes its slot appear without a manual refresh. Polling (not
+        // track-devices) keeps this on the blocking API every shell uses.
+        {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut last: Option<Vec<DeviceInfo>> = None;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    if let Ok(devices) = list_devices() {
+                        if last.as_ref() != Some(&devices) {
+                            last = Some(devices.clone());
+                            if tx.send(Event::DevicesChanged(devices)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
         let session = Self {
             queue: TransferQueue::new(tx.clone()),
             events: tx,

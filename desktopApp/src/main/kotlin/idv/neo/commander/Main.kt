@@ -244,6 +244,12 @@ private fun CommanderApp(
         client?.devices?.collectAsState()
             ?: remember { mutableStateOf(emptyList()) }
     val devices by devicesState
+    // 是否已完成至少一次裝置掃描（refreshDevices 成功）；未掃描前清單空
+    // 不代表沒裝置，不顯示「未偵測到」提示。
+    var devicesScanned by remember { mutableStateOf(false) }
+    // 上次已提示過的裝置 serial 集合，狀態列只在清單變化時更新，
+    // 避免背景掃描每輪都蓋掉其他訊息（錯誤、傳輸結果等）。
+    var lastDeviceSerials by remember { mutableStateOf<Set<String>?>(null) }
     val tasksState: androidx.compose.runtime.State<List<TaskUi>> =
         client?.tasks?.collectAsState()
             ?: remember { mutableStateOf(emptyList()) }
@@ -297,7 +303,9 @@ private fun CommanderApp(
         reload(index)
         client?.let { c ->
             scope.launch {
-                c.refreshDevices().onFailure { status = "裝置掃描失敗：${it.message}" }
+                c.refreshDevices()
+                    .onSuccess { devicesScanned = true }
+                    .onFailure { status = "裝置掃描失敗：${it.message}" }
             }
         }
     }
@@ -306,7 +314,9 @@ private fun CommanderApp(
         reload(0); reload(1)
         client?.let { c ->
             scope.launch {
-                c.refreshDevices().onFailure { status = "裝置掃描失敗：${it.message}" }
+                c.refreshDevices()
+                    .onSuccess { devicesScanned = true }
+                    .onFailure { status = "裝置掃描失敗：${it.message}" }
             }
         }
     }
@@ -445,9 +455,22 @@ private fun CommanderApp(
         }
     }
     // 右窗格預設：有裝置就顯示第一台的 /sdcard（使用者手動導航後不再搶）。
-    LaunchedEffect(devices) {
+    // 狀態列裝置提示也掛這裡：只在 serial 集合變化時更新一次，
+    // 背景掃描（core 每 2 秒）清單沒變就不碰狀態列。
+    LaunchedEffect(devices, devicesScanned) {
+        val serials = devices.mapTo(LinkedHashSet()) { it.serial }
+        if (serials != lastDeviceSerials && (devicesScanned || serials.isNotEmpty())) {
+            lastDeviceSerials = serials
+            status = if (serials.isEmpty()) {
+                "未偵測到 ADB 裝置：確認 USB 偵錯已開、裝置已授權（看裝置畫面 RSA 提示），或按窗格 ⟳ 重掃"
+            } else {
+                "偵測到裝置 ${serials.joinToString("、")}"
+            }
+        }
         val first = devices.firstOrNull()
-        if (first != null && !rightTouched) {
+        if (first != null && !rightTouched &&
+            right.location != Location.adb(first.serial, "/sdcard")
+        ) {
             right.location = Location.adb(first.serial, "/sdcard")
             reload(1)
         }
