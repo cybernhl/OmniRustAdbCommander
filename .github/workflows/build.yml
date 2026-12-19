@@ -127,8 +127,8 @@ jobs:
       - name: verify native library is inside the package
         shell: bash
         run: |
-          find desktopApp/build/compose/binaries -name "commander_jni.*" -print
-          test -n "$(find desktopApp/build/compose/binaries -name 'commander_jni.*' -print -quit)"
+          find desktopApp/build/compose/binaries -name "*commander_jni*" -print
+          test -n "$(find desktopApp/build/compose/binaries -name '*commander_jni*' -print -quit)"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
