@@ -210,6 +210,15 @@ fn execute(
             Ok((0, Some(0)))
         }
         TaskKind::Copy { src, dst } => copy(src, dst, progress),
+        TaskKind::Move { src, dst } => {
+            let result = copy(src, dst, progress)?;
+            backend_for(&src.endpoint).delete(&src.path)?;
+            Ok(result)
+        }
+        TaskKind::Delete { target } => {
+            backend_for(&target.endpoint).delete(&target.path)?;
+            Ok((0, Some(0)))
+        }
     }
 }
 

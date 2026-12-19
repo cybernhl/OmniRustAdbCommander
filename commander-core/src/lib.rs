@@ -102,6 +102,44 @@ mod tests {
     }
 
     #[test]
+    fn move_directory_removes_source_and_delete_queues() {
+        let src_dir = temp_dir("move-tree");
+        let dst_dir = temp_dir("move-dst");
+        std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+        std::fs::write(src_dir.join("sub/b.txt"), b"hello").unwrap();
+
+        let (session, rx) = Session::new();
+        session
+            .execute(Command::Mkdir {
+                location: Location::local(dst_dir.join("made").to_string_lossy()),
+            })
+            .unwrap();
+        assert!(dst_dir.join("made").is_dir());
+
+        let ids = session
+            .execute(Command::EnqueueMove {
+                src: Location::local(src_dir.to_string_lossy()),
+                dst_dir: Location::local(dst_dir.to_string_lossy()),
+            })
+            .unwrap();
+        wait_finished(&rx, ids.len());
+        let root_name = src_dir.file_name().unwrap().to_string_lossy();
+        assert_eq!(
+            std::fs::read(dst_dir.join(&*root_name).join("sub/b.txt")).unwrap(),
+            b"hello"
+        );
+        assert!(!src_dir.exists(), "source tree removed after move");
+
+        let ids = session
+            .execute(Command::Delete {
+                location: Location::local(dst_dir.join("made").to_string_lossy()),
+            })
+            .unwrap();
+        wait_finished(&rx, ids.len());
+        assert!(!dst_dir.join("made").exists());
+    }
+
+    #[test]
     fn paused_queue_holds_tasks_until_resume() {
         let src_dir = temp_dir("pause-src");
         let dst_dir = temp_dir("pause-dst");

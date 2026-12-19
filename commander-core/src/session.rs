@@ -34,7 +34,15 @@ impl Session {
 
     pub fn execute(&self, command: Command) -> CoreResult<Vec<TaskId>> {
         match command {
-            Command::EnqueueCopy { src, dst_dir } => self.enqueue_copy(&src, &dst_dir),
+            Command::EnqueueCopy { src, dst_dir } => self.enqueue_transfer(&src, &dst_dir, false),
+            Command::EnqueueMove { src, dst_dir } => self.enqueue_transfer(&src, &dst_dir, true),
+            Command::Mkdir { location } => {
+                self.mkdir(&location)?;
+                Ok(vec![])
+            }
+            Command::Delete { location } => Ok(vec![self
+                .queue
+                .enqueue(TaskKind::Delete { target: location })]),
             Command::CancelTask { id } => {
                 self.queue.cancel(id);
                 Ok(vec![])
@@ -93,15 +101,30 @@ impl Session {
     }
 
     /// Expand `src` (file or directory, recursively) into queue tasks that
-    /// copy into `dst_dir`. Returns the created task ids in order.
-    fn enqueue_copy(&self, src: &Location, dst_dir: &Location) -> CoreResult<Vec<TaskId>> {
+    /// copy (or move) into `dst_dir`. Returns the created task ids in order.
+    /// Directory moves append Delete tasks for source dirs after their
+    /// children, so the sequential queue empties dirs before removing them.
+    fn enqueue_transfer(
+        &self,
+        src: &Location,
+        dst_dir: &Location,
+        moving: bool,
+    ) -> CoreResult<Vec<TaskId>> {
         let backend = backend_for(&src.endpoint);
         let entry = backend.stat(&src.path)?;
         let mut ids = Vec::new();
         if !entry.is_dir {
-            ids.push(self.queue.enqueue(TaskKind::Copy {
-                src: src.clone(),
-                dst: dst_dir.join(&entry.name),
+            let dst = dst_dir.join(&entry.name);
+            ids.push(self.queue.enqueue(if moving {
+                TaskKind::Move {
+                    src: src.clone(),
+                    dst,
+                }
+            } else {
+                TaskKind::Copy {
+                    src: src.clone(),
+                    dst,
+                }
             }));
             return Ok(ids);
         }
@@ -111,7 +134,12 @@ impl Session {
         ids.push(self.queue.enqueue(TaskKind::Mkdir {
             dst: dst_root.clone(),
         }));
-        self.enqueue_children(src, &dst_root, &mut ids)?;
+        self.enqueue_children(src, &dst_root, moving, &mut ids)?;
+        if moving {
+            ids.push(self.queue.enqueue(TaskKind::Delete {
+                target: src.clone(),
+            }));
+        }
         Ok(ids)
     }
 
@@ -119,6 +147,7 @@ impl Session {
         &self,
         src_dir: &Location,
         dst_dir: &Location,
+        moving: bool,
         ids: &mut Vec<TaskId>,
     ) -> CoreResult<()> {
         for child in self.list_dir(src_dir)? {
@@ -126,7 +155,12 @@ impl Session {
             let dst = dst_dir.join(&child.name);
             if child.is_dir {
                 ids.push(self.queue.enqueue(TaskKind::Mkdir { dst: dst.clone() }));
-                self.enqueue_children(&src, &dst, ids)?;
+                self.enqueue_children(&src, &dst, moving, ids)?;
+                if moving {
+                    ids.push(self.queue.enqueue(TaskKind::Delete { target: src }));
+                }
+            } else if moving {
+                ids.push(self.queue.enqueue(TaskKind::Move { src, dst }));
             } else {
                 ids.push(self.queue.enqueue(TaskKind::Copy { src, dst }));
             }

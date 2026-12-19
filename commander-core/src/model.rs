@@ -85,8 +85,22 @@ pub type TaskId = u64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskKind {
-    Copy { src: Location, dst: Location },
-    Mkdir { dst: Location },
+    Copy {
+        src: Location,
+        dst: Location,
+    },
+    /// Copy then delete the source file (directory moves expand to
+    /// Move files + Mkdir + Delete source dirs, in queue order).
+    Move {
+        src: Location,
+        dst: Location,
+    },
+    Mkdir {
+        dst: Location,
+    },
+    Delete {
+        target: Location,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +140,18 @@ pub enum Command {
     EnqueueCopy {
         src: Location,
         dst_dir: Location,
+    },
+    EnqueueMove {
+        src: Location,
+        dst_dir: Location,
+    },
+    /// Create a directory immediately (F7), not queued.
+    Mkdir {
+        location: Location,
+    },
+    /// Queue a delete task (F8).
+    Delete {
+        location: Location,
     },
     CancelTask {
         id: TaskId,
