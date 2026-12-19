@@ -370,6 +370,12 @@ class CoreClient private constructor(private val handle: Long) : AutoCloseable {
         (payload as JsonArray).map(::parseFileEntry)
     }
 
+    /** 本機根目錄：Windows 為存在的磁碟機（C:\\、D:\\…），Unix 為 home 與 /。 */
+    suspend fun localRoots(): Result<List<String>> = call {
+        val payload = unwrapOk(NativeCore.nativeLocalRoots(handle))
+        (payload as JsonArray).map { it.jsonPrimitive.content }
+    }
+
     suspend fun refreshDevices(): Result<List<DeviceInfoUi>> = call {
         val payload = unwrapOk(NativeCore.nativeDevices(handle))
         (payload as JsonArray).map(::parseDevice).also { _devices.value = it }

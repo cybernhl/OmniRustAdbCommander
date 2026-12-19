@@ -38,6 +38,7 @@ object NativeCore {
     external fun nativeExecute(handle: Long, commandJson: String): String
     external fun nativeListDir(handle: Long, locationJson: String): String
     external fun nativeDevices(handle: Long): String
+    external fun nativeLocalRoots(handle: Long): String
     external fun nativeTasks(handle: Long): String
 
     /** Null on timeout (no event within [timeoutMs]). */

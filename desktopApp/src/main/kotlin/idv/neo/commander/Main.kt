@@ -249,8 +249,12 @@ private fun CommanderApp(
             ?: remember { mutableStateOf(emptyList()) }
     val tasks by tasksState
 
+    // 預設位置等 localRoots 回來才定（Windows 第一個磁碟根目錄），
+    // home() 只是 roots 未到前的佔位，不再是 Windows 的預設。
     val left = remember { PaneState(Location.home()) }
     val right = remember { PaneState(Location.home()) }
+    var localRoots by remember { mutableStateOf<List<String>>(emptyList()) }
+    var leftTouched by remember { mutableStateOf(false) }
     var rightTouched by remember { mutableStateOf(false) }
     var activePane by remember { mutableStateOf(0) }
 
@@ -268,7 +272,10 @@ private fun CommanderApp(
     fun pane(index: Int) = if (index == 0) left else right
 
     fun reload(index: Int) {
-        val c = client ?: return
+        val c = client ?: run {
+            status = "native core 未載入，無法讀取目錄（磁碟機/裝置列不可用）"
+            return
+        }
         val target = pane(index)
         scope.launch {
             c.listDir(target.location)
@@ -285,6 +292,16 @@ private fun CommanderApp(
         }
     }
 
+    /** 窗格自己的 ⟳：重讀該窗格，同時刷新裝置清單（插拔後靠這個）。 */
+    fun reloadPane(index: Int) {
+        reload(index)
+        client?.let { c ->
+            scope.launch {
+                c.refreshDevices().onFailure { status = "裝置掃描失敗：${it.message}" }
+            }
+        }
+    }
+
     fun reloadAll() {
         reload(0); reload(1)
         client?.let { c ->
@@ -295,7 +312,8 @@ private fun CommanderApp(
     }
 
     fun navigate(index: Int, location: Location) {
-        if (index == 1) rightTouched = true
+        if (index == 0) leftTouched = true else rightTouched = true
+        activePane = index
         pane(index).location = location
         pane(index).selected = emptySet()
         pane(index).anchorIndex = null
@@ -403,13 +421,25 @@ private fun CommanderApp(
         actions.move = { enqueueTransfer(activePane, pane(activePane).selectedEntries().map { it.name }, move = true) }
         actions.mkdir = { mkdirName = ""; showMkdir = true }
         actions.delete = { requestDelete() }
-        actions.reload = { reloadAll() }
+        actions.reload = { reloadPane(activePane) }
         actions.selectAll = { selectAll() }
         actions.dialogOpen = { showMkdir || showDelete }
     }
 
     LaunchedEffect(client) {
         if (client != null) {
+            client.localRoots()
+                .onSuccess { roots ->
+                    localRoots = roots
+                    // 左窗格第一個磁碟根目錄；右窗格第二個（沒有就同一個），
+                    // 但右窗格已被裝置 /sdcard 佔用或使用者動過就不搶。
+                    if (!leftTouched) roots.firstOrNull()?.let { left.location = Location.local(it) }
+                    if (!rightTouched && right.location.endpoint is Endpoint.Local) {
+                        (roots.getOrNull(1) ?: roots.firstOrNull())
+                            ?.let { right.location = Location.local(it) }
+                    }
+                }
+                .onFailure { status = "讀取本機磁碟機失敗：${it.message}" }
             reloadAll()
             client.refreshTasks()
         }
@@ -439,28 +469,16 @@ private fun CommanderApp(
             .onGloballyPositioned { geometry.rootPos = it.positionInWindow() },
     ) {
         Column(modifier = Modifier.fillMaxSize().padding(6.dp)) {
-            DriveBar(
-                devices = devices,
-                onThemeChange = onThemeChange,
-                onHome = { navigate(activePane, Location.home()) },
-                onDevice = { device -> navigate(activePane, Location.adb(device.serial, "/sdcard")) },
-                onRefresh = { reloadAll() },
-                onRestartAdb = {
-                    val c = client ?: run { status = "native core 未載入"; return@DriveBar }
-                    scope.launch {
-                        status = "重啟 ADB server 中…"
-                        c.restartAdb()
-                            .onSuccess { status = "ADB server 已重啟"; reloadAll() }
-                            .onFailure { status = "重啟 ADB server 失敗：${it.message}" }
-                    }
-                },
-            )
+            ThemeBar(onThemeChange = onThemeChange)
             Spacer(Modifier.height(6.dp))
             Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 for (index in 0..1) {
                     if (index == 1) Spacer(Modifier.width(6.dp))
                     FilePane(
                         state = pane(index),
+                        localRoots = localRoots,
+                        devices = devices,
+                        onReloadPane = { reloadPane(index) },
                         active = activePane == index,
                         dropHighlighted = dragFrom != null && dragFrom != index && dropHover,
                         modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -511,7 +529,18 @@ private fun CommanderApp(
                 }
             }
             Spacer(Modifier.height(6.dp))
-            QueuePanel(tasks)
+            QueuePanel(
+                tasks,
+                onRestartAdb = {
+                    val c = client ?: run { status = "native core 未載入，無法重啟 ADB server"; return@QueuePanel }
+                    scope.launch {
+                        status = "重啟 ADB server 中…"
+                        c.restartAdb()
+                            .onSuccess { status = "ADB server 已重啟"; reloadAll() }
+                            .onFailure { status = "重啟 ADB server 失敗：${it.message}" }
+                    }
+                },
+            )
             Spacer(Modifier.height(6.dp))
             FKeyBar(
                 onCopy = { actions.copy() },
@@ -578,28 +607,9 @@ private fun CommanderApp(
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun DriveBar(
-    devices: List<DeviceInfoUi>,
-    onThemeChange: (CommanderColors) -> Unit,
-    onHome: () -> Unit,
-    onDevice: (DeviceInfoUi) -> Unit,
-    onRefresh: () -> Unit,
-    onRestartAdb: () -> Unit,
-) {
+private fun ThemeBar(onThemeChange: (CommanderColors) -> Unit) {
     val colors = LocalCommanderColors.current
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Chip("本機 Home", highlighted = false, onClick = onHome)
-        // 裝置插上才出現裝置槽，沒裝置就不顯示。
-        devices.forEach { device ->
-            Chip(
-                "ADB · ${device.serial}" +
-                    if (device.state != "device") "（${device.state}）" else "",
-                highlighted = true,
-                onClick = { onDevice(device) },
-            )
-        }
-        Chip("Ctrl+R 重新整理", highlighted = false, onClick = onRefresh)
-        Chip("重啟 ADB server", highlighted = false, onClick = onRestartAdb)
         Spacer(Modifier.weight(1f))
         AllThemes.forEach { theme ->
             Box(
@@ -622,6 +632,66 @@ private fun DriveBar(
                 )
             }
         }
+    }
+}
+
+/** 磁碟根目錄短名：C:\\ -> C:，/ -> /，home 路徑 -> ~。 */
+private fun rootLabel(root: String): String = when {
+    root.length >= 2 && root[1] == ':' -> root.substring(0, 2)
+    root == "/" -> "/"
+    else -> "~"
+}
+
+/**
+ * 每個窗格自己的磁碟機列：本機磁碟 chips（Windows C: D: E:…）+ ADB 裝置
+ * chips（有裝置才出現），最右邊 ⟳ 重讀該窗格。點 chip 只導航這個窗格。
+ */
+@Composable
+private fun PaneDriveBar(
+    location: Location,
+    localRoots: List<String>,
+    devices: List<DeviceInfoUi>,
+    onNavigate: (Location) -> Unit,
+    onReload: () -> Unit,
+) {
+    val colors = LocalCommanderColors.current
+    // 目前所在磁碟：路徑前綴相符且最長的那個 root（Unix home 與 / 並存時取 home）。
+    val currentRoot = if (location.endpoint is Endpoint.Local) {
+        localRoots
+            .filter { location.path.startsWith(it, ignoreCase = true) }
+            .maxByOrNull { it.length }
+    } else {
+        null
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .background(colors.header)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (localRoots.isEmpty() && devices.isEmpty()) {
+            BasicText(
+                "（無磁碟機清單：native core 未載入或尚未讀取）",
+                style = TextStyle(color = colors.muted, fontSize = 11.sp),
+            )
+        }
+        localRoots.forEach { root ->
+            Chip(
+                rootLabel(root),
+                highlighted = root == currentRoot,
+                onClick = { onNavigate(Location.local(root)) },
+            )
+        }
+        devices.forEach { device ->
+            Chip(
+                "ADB · ${device.serial}" +
+                    if (device.state != "device") "（${device.state}）" else "",
+                highlighted = (location.endpoint as? Endpoint.Adb)?.serial == device.serial,
+                onClick = { onNavigate(Location.adb(device.serial, "/sdcard")) },
+            )
+        }
+        Spacer(Modifier.weight(1f))
+        Chip("⟳", highlighted = false, onClick = onReload)
     }
 }
 
@@ -665,6 +735,9 @@ private fun formatDate(modified: Long?): String =
 @Composable
 private fun FilePane(
     state: PaneState,
+    localRoots: List<String>,
+    devices: List<DeviceInfoUi>,
+    onReloadPane: () -> Unit,
     active: Boolean,
     dropHighlighted: Boolean,
     modifier: Modifier = Modifier,
@@ -710,6 +783,13 @@ private fun FilePane(
             .onGloballyPositioned { onBounds(it.boundsInWindow()) }
             .clickable { onActivate() },
     ) {
+        PaneDriveBar(
+            location = state.location,
+            localRoots = localRoots,
+            devices = devices,
+            onNavigate = { onActivate(); onNavigate(it) },
+            onReload = { onActivate(); onReloadPane() },
+        )
         Row(
             modifier = Modifier.fillMaxWidth()
                 .background(
@@ -846,7 +926,7 @@ private fun formatBytes(size: Long): String = when {
 
 
 @Composable
-private fun QueuePanel(tasks: List<TaskUi>) {
+private fun QueuePanel(tasks: List<TaskUi>, onRestartAdb: () -> Unit) {
     val colors = LocalCommanderColors.current
     Column(
         modifier = Modifier.fillMaxWidth()
@@ -854,10 +934,14 @@ private fun QueuePanel(tasks: List<TaskUi>) {
             .border(1.dp, colors.line, RoundedCornerShape(4.dp))
             .padding(horizontal = 8.dp, vertical = 6.dp),
     ) {
-        BasicText(
-            "傳輸佇列（Background Transfer Manager）",
-            style = TextStyle(color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.Bold),
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BasicText(
+                "傳輸佇列（Background Transfer Manager）",
+                style = TextStyle(color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                modifier = Modifier.weight(1f),
+            )
+            Chip("重啟 ADB server", highlighted = false, onClick = onRestartAdb)
+        }
         Spacer(Modifier.height(4.dp))
         if (tasks.isEmpty()) {
             BasicText(
