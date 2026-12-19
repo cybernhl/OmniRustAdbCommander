@@ -114,7 +114,7 @@ jobs:
           code=$?
           tail -60 gradle-dist.log
           if [ $code -ne 0 ]; then
-            grep -E "^e: |error:|What went wrong|FAILED" -A 3 gradle-dist.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -40 gradle-dist.log | while IFS= read -r line; do echo "::error::$line"; done
           fi
           exit $code
       - name: verify native library is inside the package
