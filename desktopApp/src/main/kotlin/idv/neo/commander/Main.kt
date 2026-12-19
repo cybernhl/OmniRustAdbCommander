@@ -37,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
@@ -53,6 +54,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -63,6 +66,7 @@ import androidx.compose.ui.window.rememberWindowState
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
+import javax.swing.filechooser.FileSystemView
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -199,6 +203,7 @@ fun main() = application {
         CompositionLocalProvider(LocalCommanderColors provides theme) {
             CommanderApp(
                 onThemeChange = { theme = it },
+                onExit = { exitApplication() },
                 actions = actions,
                 modifiers = { Modifiers(ctrlDown, shiftDown) },
             )
@@ -297,6 +302,7 @@ private class Geometry {
 @Composable
 private fun CommanderApp(
     onThemeChange: (CommanderColors) -> Unit,
+    onExit: () -> Unit,
     actions: WindowActions,
     modifiers: () -> Modifiers,
 ) {
@@ -346,6 +352,8 @@ private fun CommanderApp(
     var rightTouched by remember { mutableStateOf(false) }
     var activePane by remember { mutableStateOf(0) }
 
+    var commandText by remember { mutableStateOf("") }
+    var commandFocused by remember { mutableStateOf(false) }
     var showMkdir by remember { mutableStateOf(false) }
     var mkdirName by remember { mutableStateOf("") }
     var showDelete by remember { mutableStateOf(false) }
@@ -599,7 +607,7 @@ private fun CommanderApp(
         actions.delete = { requestDelete() }
         actions.reload = { reloadPane(activePane) }
         actions.selectAll = { selectAll() }
-        actions.dialogOpen = { showMkdir || showDelete }
+        actions.dialogOpen = { showMkdir || showDelete || commandFocused }
     }
 
     LaunchedEffect(client) {
@@ -652,17 +660,42 @@ private fun CommanderApp(
         modifier = Modifier.fillMaxSize().background(colors.bg)
             .onGloballyPositioned { geometry.rootPos = it.positionInWindow() },
     ) {
-        Column(modifier = Modifier.fillMaxSize().padding(6.dp)) {
-            ThemeBar(onThemeChange = onThemeChange)
-            Spacer(Modifier.height(6.dp))
+        Column(modifier = Modifier.fillMaxSize().padding(2.dp)) {
+            MenuBar(
+                onThemeChange = onThemeChange,
+                onMenuClick = { status = "選單「$it」尚未實作" },
+            )
+            ToolBar(
+                onReload = { reloadPane(activePane) },
+                onParent = {
+                    pane(activePane).location.parent()?.let { navigate(activePane, it) }
+                },
+                onMkdir = { actions.mkdir() },
+                onDelete = { actions.delete() },
+                onSwap = {
+                    val tmp = left.location
+                    left.location = right.location
+                    right.location = tmp
+                    leftTouched = true; rightTouched = true
+                    reload(0); reload(1)
+                },
+            )
             Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 for (index in 0..1) {
-                    if (index == 1) Spacer(Modifier.width(6.dp))
+                    if (index == 1) Spacer(Modifier.width(3.dp))
                     FilePane(
                         state = pane(index),
                         localRoots = localRoots,
                         devices = devices,
                         onReloadPane = { reloadPane(index) },
+                        onNetworkNeighborhood = {
+                            val first = devices.firstOrNull()
+                            if (first != null) {
+                                navigate(index, Location.adb(first.serial, "/sdcard"))
+                            } else {
+                                status = "Network Neighborhood：未偵測到 ADB 裝置"
+                            }
+                        },
                         active = activePane == index,
                         dropHighlighted = dragFrom != null && dragFrom != index && dropHover,
                         modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -712,7 +745,7 @@ private fun CommanderApp(
                     )
                 }
             }
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(3.dp))
             QueuePanel(
                 tasks,
                 onRestartAdb = {
@@ -725,20 +758,46 @@ private fun CommanderApp(
                     }
                 },
             )
-            Spacer(Modifier.height(6.dp))
-            FKeyBar(
-                onCopy = { actions.copy() },
-                onMove = { actions.move() },
-                onMkdir = { actions.mkdir() },
-                onDelete = { actions.delete() },
-            )
-            Spacer(Modifier.height(4.dp))
             BasicText(
                 status,
                 style = TextStyle(color = colors.muted, fontSize = 11.sp),
                 modifier = Modifier.fillMaxWidth()
-                    .background(colors.header, RoundedCornerShape(4.dp))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+            CommandLine(
+                location = pane(activePane).location,
+                text = commandText,
+                onTextChange = { commandText = it },
+                onFocusChange = { commandFocused = it },
+                onSubmit = {
+                    val input = commandText.trim()
+                    if (input.isNotEmpty()) {
+                        val current = pane(activePane).location
+                        val target = when {
+                            current.endpoint is Endpoint.Adb && input.startsWith("/") ->
+                                Location.adb(
+                                    (current.endpoint as Endpoint.Adb).serial, input
+                                )
+                            File(input).isDirectory -> Location.local(input)
+                            else -> null
+                        }
+                        if (target != null) {
+                            navigate(activePane, target)
+                            commandText = ""
+                        } else {
+                            status = "命令列路徑不存在或不是資料夾：$input"
+                        }
+                    }
+                },
+            )
+            FKeyBar(
+                onView = { status = "F3 View 尚未實作" },
+                onEdit = { status = "F4 Edit 尚未實作" },
+                onCopy = { actions.copy() },
+                onMove = { actions.move() },
+                onMkdir = { actions.mkdir() },
+                onDelete = { actions.delete() },
+                onExit = onExit,
             )
         }
 
@@ -791,21 +850,36 @@ private fun CommanderApp(
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun ThemeBar(onThemeChange: (CommanderColors) -> Unit) {
+private fun MenuBar(
+    onThemeChange: (CommanderColors) -> Unit,
+    onMenuClick: (String) -> Unit,
+) {
     val colors = LocalCommanderColors.current
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        modifier = Modifier.fillMaxWidth().background(colors.bg)
+            .padding(horizontal = 2.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        listOf("File", "Mark", "Commands", "Net", "Show", "Configuration", "Start")
+            .forEach { menu ->
+                BasicText(
+                    menu,
+                    style = TextStyle(color = colors.ink, fontSize = 12.sp),
+                    modifier = Modifier.clickable { onMenuClick(menu) }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
         Spacer(Modifier.weight(1f))
         AllThemes.forEach { theme ->
             Box(
                 modifier = Modifier
-                    .padding(start = 4.dp)
+                    .padding(start = 3.dp)
                     .background(
                         if (theme == colors) colors.accent else colors.button,
-                        RoundedCornerShape(4.dp),
                     )
-                    .border(1.dp, colors.line, RoundedCornerShape(4.dp))
+                    .border(1.dp, colors.line)
                     .clickable { onThemeChange(theme) }
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
             ) {
                 BasicText(
                     theme.name,
@@ -819,6 +893,98 @@ private fun ThemeBar(onThemeChange: (CommanderColors) -> Unit) {
     }
 }
 
+/** TC 工具列：只放真的有功能的符號按鈕。 */
+@Composable
+private fun ToolBar(
+    onReload: () -> Unit,
+    onParent: () -> Unit,
+    onMkdir: () -> Unit,
+    onDelete: () -> Unit,
+    onSwap: () -> Unit,
+) {
+    val colors = LocalCommanderColors.current
+    val buttons = listOf(
+        "⟳" to onReload,
+        "↑" to onParent,
+        "＋" to onMkdir,
+        "✕" to onDelete,
+        "⇄" to onSwap,
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth().background(colors.bg)
+            .border(1.dp, colors.line)
+            .padding(horizontal = 2.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        buttons.forEach { (label, action) ->
+            Box(
+                modifier = Modifier.padding(end = 2.dp)
+                    .background(colors.button)
+                    .border(1.dp, colors.line)
+                    .clickable { action() }
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                BasicText(
+                    label,
+                    style = TextStyle(color = colors.ink, fontSize = 13.sp),
+                )
+            }
+        }
+    }
+}
+
+/** TC 命令列：active 路徑 + > 輸入框，Enter 跳到輸入路徑。 */
+@Composable
+private fun CommandLine(
+    location: Location,
+    text: String,
+    onTextChange: (String) -> Unit,
+    onFocusChange: (Boolean) -> Unit,
+    onSubmit: () -> Unit,
+) {
+    val colors = LocalCommanderColors.current
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .border(1.dp, colors.line)
+            .background(colors.pane)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        BasicText(
+            tcPath(location) + ">",
+            style = TextStyle(color = colors.ink, fontSize = 12.sp),
+        )
+        BasicTextField(
+            value = text,
+            onValueChange = onTextChange,
+            singleLine = true,
+            textStyle = TextStyle(color = colors.ink, fontSize = 12.sp),
+            cursorBrush = SolidColor(colors.accent),
+            modifier = Modifier.weight(1f)
+                .onFocusChanged { onFocusChange(it.isFocused) }
+                .onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown &&
+                        (event.key == Key.Enter || event.key == Key.NumPadEnter)
+                    ) {
+                        onSubmit(); true
+                    } else {
+                        false
+                    }
+                }
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+        )
+    }
+}
+
+/** TC 路徑列形式：e:\\新增資料夾 (3)\\*.*，ADB 用 \\\\serial\\path\\*.*。 */
+private fun tcPath(location: Location): String = when (val e = location.endpoint) {
+    Endpoint.Local -> location.path.trimEnd('\\', '/') + "\\"
+    is Endpoint.Adb -> "\\\\" + e.serial + location.path.replace('/', '\\') + "\\"
+}
+
+private fun tcPathMask(location: Location): String = tcPath(location) + "*.*"
+
 /** 磁碟根目錄短名：C:\\ -> C:，/ -> /，home 路徑 -> ~。 */
 private fun rootLabel(root: String): String = when {
     root.length >= 2 && root[1] == ':' -> root.substring(0, 2)
@@ -827,8 +993,9 @@ private fun rootLabel(root: String): String = when {
 }
 
 /**
- * 每個窗格自己的磁碟機列：本機磁碟 chips（Windows C: D: E:…）+ ADB 裝置
- * chips（有裝置才出現），最右邊 ⟳ 重讀該窗格。點 chip 只導航這個窗格。
+ * 每個窗格自己的磁碟下拉框（TC 形式）：顯示目前磁碟字母，點開清單
+ * 各磁碟字母+標籤、ADB 裝置、最後 Network Neighborhood；旁邊顯示
+ * 該磁碟可用空間，最右邊 ⟳ 重讀該窗格。
  */
 @Composable
 private fun PaneDriveBar(
@@ -836,10 +1003,11 @@ private fun PaneDriveBar(
     localRoots: List<String>,
     devices: List<DeviceInfoUi>,
     onNavigate: (Location) -> Unit,
+    onNetworkNeighborhood: () -> Unit,
     onReload: () -> Unit,
 ) {
     val colors = LocalCommanderColors.current
-    // 目前所在磁碟：路徑前綴相符且最長的那個 root（Unix home 與 / 並存時取 home）。
+    var expanded by remember { mutableStateOf(false) }
     val currentRoot = if (location.endpoint is Endpoint.Local) {
         localRoots
             .filter { location.path.startsWith(it, ignoreCase = true) }
@@ -847,37 +1015,123 @@ private fun PaneDriveBar(
     } else {
         null
     }
-    Row(
-        modifier = Modifier.fillMaxWidth()
-            .background(colors.header)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (localRoots.isEmpty() && devices.isEmpty()) {
+    val driveLetter = when (val e = location.endpoint) {
+        Endpoint.Local -> currentRoot?.let { rootLabel(it).lowercase() } ?: "?"
+        is Endpoint.Adb -> "\\"
+    }
+    val volumeLabels = remember(localRoots) {
+        localRoots.associateWith { root ->
+            runCatching {
+                FileSystemView.getFileSystemView()
+                    .getSystemDisplayName(File(root))
+                    .substringBefore(" (")
+                    .trim()
+            }.getOrDefault("")
+        }
+    }
+    val spaceText = when (val e = location.endpoint) {
+        Endpoint.Local -> currentRoot?.let { root ->
+            val file = File(root)
+            val freeK = file.usableSpace / 1024
+            val totalK = file.totalSpace / 1024
+            val label = volumeLabels[root].orEmpty()
+            (if (label.isNotEmpty()) "[$label] " else "") +
+                "${grouped(freeK)} k of ${grouped(totalK)} k free"
+        } ?: ""
+        is Endpoint.Adb -> "ADB · ${e.serial}"
+    }
+    Box(modifier = Modifier.fillMaxWidth().zIndex(2f)) {
+        Row(
+            modifier = Modifier.fillMaxWidth()
+                .background(colors.header)
+                .padding(horizontal = 3.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = Modifier.background(colors.pane)
+                    .border(1.dp, colors.line)
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicText(
+                    driveLetter,
+                    style = TextStyle(color = colors.ink, fontSize = 12.sp),
+                    modifier = Modifier.width(28.dp),
+                )
+                BasicText(
+                    "▾",
+                    style = TextStyle(color = colors.muted, fontSize = 11.sp),
+                )
+            }
+            Spacer(Modifier.width(6.dp))
             BasicText(
-                "（無磁碟機清單）",
-                style = TextStyle(color = colors.muted, fontSize = 11.sp),
+                spaceText,
+                style = TextStyle(color = colors.ink, fontSize = 12.sp),
+                modifier = Modifier.weight(1f),
             )
+            Chip("⟳", highlighted = false, onClick = onReload)
         }
-        localRoots.forEach { root ->
-            Chip(
-                rootLabel(root),
-                highlighted = root == currentRoot,
-                onClick = { onNavigate(Location.local(root)) },
-            )
+        if (expanded) {
+            Column(
+                modifier = Modifier.offset(y = 26.dp)
+                    .width(260.dp)
+                    .background(colors.pane)
+                    .border(1.dp, colors.line)
+                    .padding(vertical = 2.dp),
+            ) {
+                localRoots.forEach { root ->
+                    val label = volumeLabels[root].orEmpty()
+                    val selected = root == currentRoot
+                    BasicText(
+                        rootLabel(root).lowercase().removeSuffix(":") +
+                            if (label.isNotEmpty()) "  $label" else "",
+                        style = TextStyle(
+                            color = if (selected) colors.onAccent else colors.ink,
+                            fontSize = 12.sp,
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                            .background(
+                                if (selected) colors.accent else Color.Transparent
+                            )
+                            .clickable {
+                                expanded = false
+                                onNavigate(Location.local(root))
+                            }
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+                devices.forEach { device ->
+                    BasicText(
+                        "\\  ADB · ${device.serial}" +
+                            if (device.state != "device") " (${device.state})" else "",
+                        style = TextStyle(color = colors.ink, fontSize = 12.sp),
+                        modifier = Modifier.fillMaxWidth()
+                            .clickable {
+                                expanded = false
+                                onNavigate(Location.adb(device.serial, "/sdcard"))
+                            }
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+                BasicText(
+                    "\\  Network Neighborhood",
+                    style = TextStyle(color = colors.ink, fontSize = 12.sp),
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable {
+                            expanded = false
+                            onNetworkNeighborhood()
+                        }
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
         }
-        devices.forEach { device ->
-            Chip(
-                "ADB · ${device.serial}" +
-                    if (device.state != "device") "（${device.state}）" else "",
-                highlighted = (location.endpoint as? Endpoint.Adb)?.serial == device.serial,
-                onClick = { onNavigate(Location.adb(device.serial, "/sdcard")) },
-            )
-        }
-        Spacer(Modifier.weight(1f))
-        Chip("⟳", highlighted = false, onClick = onReload)
     }
 }
+
+/** 千分位整數（TC Size/空間欄）。 */
+private fun grouped(value: Long): String =
+    value.toString().reversed().chunked(3).joinToString(",").reversed()
 
 @Composable
 private fun Chip(label: String, highlighted: Boolean, onClick: () -> Unit) {
@@ -901,20 +1155,35 @@ private fun Chip(label: String, highlighted: Boolean, onClick: () -> Unit) {
     }
 }
 
-private fun formatSize(entry: FileEntryUi): String {
-    if (entry.isDir) return "<DIR>"
-    val size = entry.size
-    return when {
-        size < 1024 -> "$size B"
-        size < 1024 * 1024 -> "%.1f KB".format(size / 1024.0)
-        size < 1024L * 1024 * 1024 -> "%.1f MB".format(size / 1048576.0)
-        else -> "%.2f GB".format(size / 1073741824.0)
+/** TC Size 欄：資料夾 <DIR>，檔案千分位 bytes。 */
+private fun formatSize(entry: FileEntryUi): String =
+    if (entry.isDir) "<DIR>" else grouped(entry.size)
+
+private fun formatDate(modified: Long?): String =
+    modified?.let { SimpleDateFormat("yyyy/MM/dd HH:mm").format(Date(it * 1000)) } ?: ""
+
+/** Ext 欄：副檔名拆出來（資料夾與 dotfile 無副檔名）。 */
+private fun splitExt(entry: FileEntryUi): Pair<String, String> {
+    if (entry.isDir) return entry.name to ""
+    val idx = entry.name.lastIndexOf('.')
+    return if (idx > 0) {
+        entry.name.substring(0, idx) to entry.name.substring(idx + 1)
+    } else {
+        entry.name to ""
     }
 }
 
-private fun formatDate(modified: Long?): String =
-    modified?.let { SimpleDateFormat("yyyy-MM-dd HH:mm").format(Date(it * 1000)) } ?: ""
-
+/** Attr 欄：本機 d/r/h 簡化，ADB ---。 */
+private fun attrText(location: Location, entry: FileEntryUi): String {
+    if (location.endpoint !is Endpoint.Local) return "---"
+    val file = File(location.path, entry.name)
+    val attrs = buildString {
+        if (entry.isDir) append('d')
+        if (file.exists() && !file.canWrite()) append('r')
+        if (entry.isHidden) append('h')
+    }
+    return attrs.ifEmpty { "---" }
+}
 
 @Composable
 private fun FilePane(
@@ -922,6 +1191,7 @@ private fun FilePane(
     localRoots: List<String>,
     devices: List<DeviceInfoUi>,
     onReloadPane: () -> Unit,
+    onNetworkNeighborhood: () -> Unit,
     active: Boolean,
     dropHighlighted: Boolean,
     modifier: Modifier = Modifier,
@@ -938,7 +1208,6 @@ private fun FilePane(
     val colors = LocalCommanderColors.current
     var lastClickName by remember { mutableStateOf<String?>(null) }
     var lastClickTime by remember { mutableStateOf(0L) }
-    // 每列在 window 座標系的位置，拖曳起點換算用（plain map，不觸發重組）。
     val rowPositions = remember { HashMap<String, Offset>() }
 
     fun onRowClick(index: Int, entry: FileEntryUi) {
@@ -958,11 +1227,10 @@ private fun FilePane(
     val selectedEntries = state.selectedEntries()
     Column(
         modifier = modifier
-            .background(colors.pane, RoundedCornerShape(4.dp))
+            .background(colors.pane)
             .border(
                 if (dropHighlighted) 2.dp else 1.dp,
                 if (dropHighlighted) colors.accent else colors.line,
-                RoundedCornerShape(4.dp),
             )
             .onGloballyPositioned { onBounds(it.boundsInWindow()) }
             .clickable { onActivate() },
@@ -972,8 +1240,10 @@ private fun FilePane(
             localRoots = localRoots,
             devices = devices,
             onNavigate = { onActivate(); onNavigate(it) },
+            onNetworkNeighborhood = { onActivate(); onNetworkNeighborhood() },
             onReload = { onActivate(); onReloadPane() },
         )
+        // 路徑列：e:\\新增資料夾 (3)\\*.*，active 深藍底白字。
         Row(
             modifier = Modifier.fillMaxWidth()
                 .background(
@@ -983,11 +1253,11 @@ private fun FilePane(
                         else -> colors.header
                     }
                 )
-                .padding(horizontal = 8.dp, vertical = 5.dp),
+                .padding(horizontal = 4.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BasicText(
-                state.location.display(),
+                tcPathMask(state.location),
                 style = TextStyle(
                     color = if (active || dropHighlighted) colors.onAccent else colors.ink,
                     fontSize = 12.sp,
@@ -995,27 +1265,32 @@ private fun FilePane(
                 ),
                 modifier = Modifier.weight(1f),
             )
-            if (selectedEntries.isNotEmpty()) {
-                BasicText(
-                    "已選 ${selectedEntries.size} 個 · " +
-                        formatBytes(selectedEntries.sumOf { if (it.isDir) 0L else it.size }),
-                    style = TextStyle(
-                        color = if (active || dropHighlighted) colors.onAccent else colors.muted,
-                        fontSize = 11.sp,
-                    ),
-                )
-            }
+            BasicText(
+                "*.*",
+                style = TextStyle(
+                    color = if (active || dropHighlighted) colors.onAccent else colors.muted,
+                    fontSize = 12.sp,
+                ),
+            )
         }
+        // 欄位標題 Name / Ext / Size / Date / Attr
         Row(
             modifier = Modifier.fillMaxWidth()
+                .background(colors.header)
                 .border(1.dp, colors.line)
-                .padding(horizontal = 8.dp, vertical = 3.dp),
+                .padding(horizontal = 4.dp, vertical = 2.dp),
         ) {
-            BasicText("Name", style = TextStyle(color = colors.muted, fontSize = 11.sp), modifier = Modifier.weight(1f))
-            BasicText("Size", style = TextStyle(color = colors.muted, fontSize = 11.sp), modifier = Modifier.width(80.dp))
-            BasicText("Date", style = TextStyle(color = colors.muted, fontSize = 11.sp), modifier = Modifier.width(120.dp))
+            val head = TextStyle(color = colors.ink, fontSize = 12.sp)
+            BasicText("↑Name", style = head, modifier = Modifier.weight(1f))
+            BasicText("Ext", style = head, modifier = Modifier.width(52.dp))
+            BasicText(
+                "Size", style = head.copy(textAlign = TextAlign.End),
+                modifier = Modifier.width(96.dp),
+            )
+            BasicText("Date", style = head, modifier = Modifier.width(118.dp))
+            BasicText("Attr", style = head, modifier = Modifier.width(44.dp))
         }
-        LazyColumn(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
             state.location.parent()?.let { parent ->
                 item(key = "..") {
                     Row(
@@ -1024,24 +1299,31 @@ private fun FilePane(
                                 onActivate()
                                 onNavigate(parent)
                             }
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                            .padding(horizontal = 4.dp, vertical = 1.dp),
                     ) {
                         BasicText(
                             "[..]",
-                            style = TextStyle(
-                                color = colors.accent,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                            ),
+                            style = TextStyle(color = colors.ink, fontSize = 12.sp),
                             modifier = Modifier.weight(1f),
                         )
-                        BasicText("<DIR>", style = TextStyle(color = colors.muted, fontSize = 12.sp), modifier = Modifier.width(80.dp))
-                        Spacer(Modifier.width(120.dp))
+                        Spacer(Modifier.width(52.dp))
+                        BasicText(
+                            "<DIR>",
+                            style = TextStyle(
+                                color = colors.ink, fontSize = 12.sp,
+                                textAlign = TextAlign.End,
+                            ),
+                            modifier = Modifier.width(96.dp),
+                        )
+                        Spacer(Modifier.width(118.dp))
+                        Spacer(Modifier.width(44.dp))
                     }
                 }
             }
             itemsIndexed(state.files, key = { _, entry -> entry.name }) { index, entry ->
                 val isSelected = entry.name in state.selected
+                val (baseName, ext) = splitExt(entry)
+                val rowColor = if (isSelected) colors.onSelection else colors.ink
                 Row(
                     modifier = Modifier.fillMaxWidth()
                         .background(if (isSelected) colors.selection else Color.Transparent)
@@ -1063,49 +1345,58 @@ private fun FilePane(
                             )
                         }
                         .clickable { onRowClick(index, entry) }
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                        .padding(horizontal = 4.dp, vertical = 1.dp),
                 ) {
                     BasicText(
-                        if (entry.isDir) "[${entry.name}]" else entry.name,
-                        style = TextStyle(
-                            color = when {
-                                isSelected -> colors.onSelection
-                                entry.isDir -> colors.accent
-                                else -> colors.ink
-                            },
-                            fontSize = 12.sp,
-                            fontWeight = if (entry.isDir) FontWeight.Bold else FontWeight.Normal,
-                        ),
+                        if (entry.isDir) "[$baseName]" else baseName,
+                        style = TextStyle(color = rowColor, fontSize = 12.sp),
                         modifier = Modifier.weight(1f),
+                    )
+                    BasicText(
+                        ext,
+                        style = TextStyle(color = rowColor, fontSize = 12.sp),
+                        modifier = Modifier.width(52.dp),
                     )
                     BasicText(
                         formatSize(entry),
                         style = TextStyle(
-                            color = if (isSelected) colors.onSelection else colors.muted,
-                            fontSize = 12.sp,
+                            color = rowColor, fontSize = 12.sp,
+                            textAlign = TextAlign.End,
                         ),
-                        modifier = Modifier.width(80.dp),
+                        modifier = Modifier.width(96.dp),
                     )
                     BasicText(
                         formatDate(entry.modified),
-                        style = TextStyle(
-                            color = if (isSelected) colors.onSelection else colors.muted,
-                            fontSize = 12.sp,
-                        ),
-                        modifier = Modifier.width(120.dp),
+                        style = TextStyle(color = rowColor, fontSize = 12.sp),
+                        modifier = Modifier.width(118.dp),
+                    )
+                    BasicText(
+                        attrText(state.location, entry),
+                        style = TextStyle(color = rowColor, fontSize = 12.sp),
+                        modifier = Modifier.width(44.dp),
                     )
                 }
             }
         }
+        // 窗格底部狀態列（TC 形式）。
+        val totalFiles = state.files.count { !it.isDir }
+        val totalDirs = state.files.count { it.isDir }
+        val selFiles = selectedEntries.count { !it.isDir }
+        val selDirs = selectedEntries.count { it.isDir }
+        val totalK = state.files.filter { !it.isDir }.sumOf { it.size } / 1024
+        val selK = selectedEntries.filter { !it.isDir }.sumOf { it.size } / 1024
+        BasicText(
+            "${grouped(selK)} k / ${grouped(totalK)} k in " +
+                "$selFiles / $totalFiles file(s), $selDirs / $totalDirs dir(s)",
+            style = TextStyle(color = colors.ink, fontSize = 12.sp),
+            modifier = Modifier.fillMaxWidth()
+                .background(colors.header)
+                .border(1.dp, colors.line)
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+        )
     }
 }
 
-private fun formatBytes(size: Long): String = when {
-    size < 1024 -> "$size B"
-    size < 1024 * 1024 -> "%.1f KB".format(size / 1024.0)
-    size < 1024L * 1024 * 1024 -> "%.1f MB".format(size / 1048576.0)
-    else -> "%.2f GB".format(size / 1073741824.0)
-}
 
 
 
@@ -1116,7 +1407,7 @@ private fun QueuePanel(tasks: List<TaskUi>, onRestartAdb: () -> Unit) {
         modifier = Modifier.fillMaxWidth()
             .background(colors.pane, RoundedCornerShape(4.dp))
             .border(1.dp, colors.line, RoundedCornerShape(4.dp))
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(horizontal = 6.dp, vertical = 3.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             BasicText(
@@ -1126,13 +1417,7 @@ private fun QueuePanel(tasks: List<TaskUi>, onRestartAdb: () -> Unit) {
             )
             Chip("重啟 ADB server", highlighted = false, onClick = onRestartAdb)
         }
-        Spacer(Modifier.height(4.dp))
-        if (tasks.isEmpty()) {
-            BasicText(
-                "佇列是空的，選檔案按 F5 加入",
-                style = TextStyle(color = colors.muted, fontSize = 11.sp),
-            )
-        }
+        if (tasks.isNotEmpty()) Spacer(Modifier.height(4.dp))
         tasks.takeLast(6).forEach { task ->
             val percent = task.percent
             Row(
@@ -1174,37 +1459,38 @@ private fun QueuePanel(tasks: List<TaskUi>, onRestartAdb: () -> Unit) {
 
 @Composable
 private fun FKeyBar(
+    onView: () -> Unit,
+    onEdit: () -> Unit,
     onCopy: () -> Unit,
     onMove: () -> Unit,
     onMkdir: () -> Unit,
     onDelete: () -> Unit,
+    onExit: () -> Unit,
 ) {
     val colors = LocalCommanderColors.current
     val keys = listOf(
-        Triple("F3 檢視", false, {}),
-        Triple("F4 編輯", false, {}),
-        Triple("F5 複製", true, onCopy),
-        Triple("F6 移動", true, onMove),
-        Triple("F7 新資料夾", true, onMkdir),
-        Triple("F8 刪除", true, onDelete),
+        "F3 View" to onView,
+        "F4 Edit" to onEdit,
+        "F5 Copy" to onCopy,
+        "F6 Move" to onMove,
+        "F7 NewFolder" to onMkdir,
+        "F8 Delete" to onDelete,
+        "Alt+F4 Exit" to onExit,
     )
-    Row(modifier = Modifier.fillMaxWidth()) {
-        keys.forEachIndexed { index, (label, hot, action) ->
+    Row(modifier = Modifier.fillMaxWidth().background(colors.bg)) {
+        keys.forEachIndexed { index, (label, action) ->
             Box(
                 modifier = Modifier.weight(1f)
-                    .padding(end = if (index == keys.lastIndex) 0.dp else 4.dp)
-                    .background(if (hot) colors.accent else colors.button, RoundedCornerShape(4.dp))
-                    .border(1.dp, colors.line, RoundedCornerShape(4.dp))
-                    .clickable(enabled = hot) { action() }
-                    .padding(vertical = 5.dp),
+                    .padding(end = if (index == keys.lastIndex) 0.dp else 2.dp)
+                    .background(colors.button)
+                    .border(1.dp, colors.line)
+                    .clickable { action() }
+                    .padding(vertical = 4.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 BasicText(
                     label,
-                    style = TextStyle(
-                        color = if (hot) colors.onAccent else colors.ink,
-                        fontSize = 11.sp,
-                    ),
+                    style = TextStyle(color = colors.ink, fontSize = 12.sp),
                 )
             }
         }
