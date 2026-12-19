@@ -13,12 +13,15 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
@@ -339,6 +342,25 @@ private fun CommanderApp(
         client?.tasks?.collectAsState()
             ?: remember { mutableStateOf(emptyList()) }
     val tasks by tasksState
+    val queuePausedState: androidx.compose.runtime.State<Boolean> =
+        client?.queuePaused?.collectAsState()
+            ?: remember { mutableStateOf(false) }
+    val queuePaused by queuePausedState
+    // 佇列浮動視窗（TC Background Transfer Manager）：有任務浮在右下角，
+    // 可收合/隱藏；隱藏後有新任務進來自動再出現。清除已完成只是 UI 隱藏。
+    var queueHidden by remember { mutableStateOf(false) }
+    var queueCollapsed by remember { mutableStateOf(false) }
+    var clearedTaskIds by remember { mutableStateOf(emptySet<Long>()) }
+    var lastSeenTaskId by remember { mutableStateOf(0L) }
+    val visibleTasks = tasks.filterNot { it.id in clearedTaskIds }.sortedBy { it.id }
+    LaunchedEffect(tasks) {
+        val maxId = tasks.maxOfOrNull { it.id } ?: 0L
+        if (maxId > lastSeenTaskId) {
+            lastSeenTaskId = maxId
+            queueHidden = false
+            queueCollapsed = false
+        }
+    }
 
     // 本機磁碟清單啟動立刻由 Kotlin 列好（不等 native）：左第一個磁碟根、
     // 右第二個（沒有就同一個）。有裝置時右窗格再自動切 /sdcard。
@@ -653,6 +675,8 @@ private fun CommanderApp(
             if (event is CoreEvent.TaskFailed) {
                 status = "任務 ${event.id} 失敗：${event.message}"
             }
+            if (event is CoreEvent.QueuePaused) status = "傳輸佇列已暫停"
+            if (event is CoreEvent.QueueResumed) status = "傳輸佇列繼續傳輸"
         }
     }
 
@@ -745,25 +769,34 @@ private fun CommanderApp(
                     )
                 }
             }
-            Spacer(Modifier.height(3.dp))
-            QueuePanel(
-                tasks,
-                onRestartAdb = {
-                    val c = client ?: run { status = "native core 未載入，無法重啟 ADB server：${nativeError?.message}"; return@QueuePanel }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicText(
+                    status,
+                    style = TextStyle(color = colors.muted, fontSize = 11.sp),
+                    modifier = Modifier.weight(1f),
+                )
+                if (queueHidden && visibleTasks.isNotEmpty()) {
+                    Chip("顯示傳輸佇列 (${visibleTasks.size})", highlighted = false) {
+                        queueHidden = false
+                    }
+                    Spacer(Modifier.width(4.dp))
+                }
+                Chip("重啟 ADB server", highlighted = false) {
+                    val c = client ?: run {
+                        status = "native core 未載入，無法重啟 ADB server：${nativeError?.message}"
+                        return@Chip
+                    }
                     scope.launch {
                         status = "重啟 ADB server 中…"
                         c.restartAdb()
                             .onSuccess { status = "ADB server 已重啟"; reloadAll() }
                             .onFailure { status = "重啟 ADB server 失敗：${it.message}" }
                     }
-                },
-            )
-            BasicText(
-                status,
-                style = TextStyle(color = colors.muted, fontSize = 11.sp),
-                modifier = Modifier.fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-            )
+                }
+            }
             CommandLine(
                 location = pane(activePane).location,
                 text = commandText,
@@ -798,6 +831,47 @@ private fun CommanderApp(
                 onMkdir = { actions.mkdir() },
                 onDelete = { actions.delete() },
                 onExit = onExit,
+            )
+        }
+
+        // 佇列浮動視窗：overlay 在右下角，不擠壓窗格（TC BTM 風格）。
+        if (!queueHidden && visibleTasks.isNotEmpty()) {
+            QueueFloatingWindow(
+                tasks = visibleTasks,
+                paused = queuePaused,
+                collapsed = queueCollapsed,
+                onToggleCollapsed = { queueCollapsed = !queueCollapsed },
+                onHide = { queueHidden = true },
+                onPauseResume = {
+                    val c = client ?: run {
+                        status = "native core 未載入，無法控制佇列：${nativeError?.message}"
+                        return@QueueFloatingWindow
+                    }
+                    scope.launch {
+                        val result = if (queuePaused) c.resume() else c.pause()
+                        result.onFailure {
+                            status = "佇列控制失敗：${it.message}"
+                        }
+                    }
+                },
+                onCancelTask = { id ->
+                    val c = client ?: return@QueueFloatingWindow
+                    scope.launch {
+                        c.cancel(id).onFailure { status = "取消任務 $id 失敗：${it.message}" }
+                    }
+                },
+                onClearFinished = {
+                    clearedTaskIds = clearedTaskIds + visibleTasks
+                        .filter {
+                            it.status is TaskStatusUi.Finished ||
+                                it.status is TaskStatusUi.Failed ||
+                                it.status is TaskStatusUi.Cancelled
+                        }
+                        .map { it.id }
+                },
+                modifier = Modifier.align(Alignment.BottomEnd)
+                    .padding(end = 10.dp, bottom = 64.dp)
+                    .width(470.dp),
             )
         }
 
@@ -1438,58 +1512,128 @@ private fun FilePane(
 
 
 
+/**
+ * TC Background Transfer Manager 風格浮動視窗：overlay 在主視窗右下角，
+ * 任務照 id 依序顯示（core 單 worker 循序執行），可暫停/繼續、取消
+ * 單一任務、清除已完成、收合或隱藏（有新任務自動再出現）。
+ */
 @Composable
-private fun QueuePanel(tasks: List<TaskUi>, onRestartAdb: () -> Unit) {
+private fun QueueFloatingWindow(
+    tasks: List<TaskUi>,
+    paused: Boolean,
+    collapsed: Boolean,
+    onToggleCollapsed: () -> Unit,
+    onHide: () -> Unit,
+    onPauseResume: () -> Unit,
+    onCancelTask: (Long) -> Unit,
+    onClearFinished: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val colors = LocalCommanderColors.current
+    val running = tasks.count { it.status is TaskStatusUi.Running }
+    val queued = tasks.count { it.status is TaskStatusUi.Queued }
+    val failed = tasks.count { it.status is TaskStatusUi.Failed }
     Column(
-        modifier = Modifier.fillMaxWidth()
-            .background(colors.pane, RoundedCornerShape(4.dp))
-            .border(1.dp, colors.line, RoundedCornerShape(4.dp))
-            .padding(horizontal = 6.dp, vertical = 3.dp),
+        modifier = modifier
+            .background(colors.pane, RoundedCornerShape(6.dp))
+            .border(1.dp, colors.line, RoundedCornerShape(6.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             BasicText(
-                "傳輸佇列（Background Transfer Manager）",
-                style = TextStyle(color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                "Background Transfer Manager",
+                style = TextStyle(
+                    color = colors.ink, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                ),
                 modifier = Modifier.weight(1f),
             )
-            Chip("重啟 ADB server", highlighted = false, onClick = onRestartAdb)
+            Chip(if (collapsed) "展開" else "收合", highlighted = false, onClick = onToggleCollapsed)
+            Chip("✕", highlighted = false, onClick = onHide)
         }
-        if (tasks.isNotEmpty()) Spacer(Modifier.height(4.dp))
-        tasks.takeLast(6).forEach { task ->
-            val percent = task.percent
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
+        BasicText(
+            buildString {
+                append("傳輸中 $running · 佇列中 $queued")
+                if (failed > 0) append(" · 失敗 $failed")
+                if (paused) append(" · 已暫停")
+            },
+            style = TextStyle(color = colors.muted, fontSize = 11.sp),
+        )
+        if (!collapsed) {
+            Spacer(Modifier.height(4.dp))
+            Column(
+                modifier = Modifier.heightIn(max = 300.dp)
+                    .verticalScroll(rememberScrollState()),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    BasicText(task.kind.title(), style = TextStyle(color = colors.ink, fontSize = 12.sp))
-                    Spacer(Modifier.height(2.dp))
-                    Box(
-                        modifier = Modifier.fillMaxWidth().height(10.dp)
-                            .background(colors.header, RoundedCornerShape(5.dp))
-                            .border(1.dp, colors.line, RoundedCornerShape(5.dp)),
-                    ) {
-                        Box(
-                            modifier = Modifier.fillMaxHeight()
-                                .fillMaxWidth((percent ?: 0f).coerceIn(0f, 1f))
-                                .background(colors.progress, RoundedCornerShape(5.dp)),
-                        )
-                    }
-                }
-                Spacer(Modifier.width(8.dp))
-                BasicText(
-                    when {
-                        task.status is TaskStatusUi.Running && percent != null ->
-                            "${(percent * 100).toInt()}%"
-                        task.status is TaskStatusUi.Running ->
-                            "${task.transferred} bytes"
-                        else -> task.status.label()
-                    },
-                    style = TextStyle(color = colors.muted, fontSize = 11.sp),
-                    modifier = Modifier.width(160.dp),
+                tasks.forEach { task -> QueueTaskRow(task, onCancelTask) }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Chip(
+                    if (paused) "▶ 繼續傳輸" else "⏸ 暫停佇列",
+                    highlighted = paused,
+                    onClick = onPauseResume,
+                )
+                Chip("清除已完成", highlighted = false, onClick = onClearFinished)
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueueTaskRow(task: TaskUi, onCancelTask: (Long) -> Unit) {
+    val colors = LocalCommanderColors.current
+    val percent = task.percent
+    val failedMessage = (task.status as? TaskStatusUi.Failed)?.message
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            BasicText(
+                "#${task.id} ${task.kind.title()}",
+                style = TextStyle(color = colors.ink, fontSize = 12.sp),
+                maxLines = 1,
+            )
+            Spacer(Modifier.height(2.dp))
+            Box(
+                modifier = Modifier.fillMaxWidth().height(10.dp)
+                    .background(colors.header, RoundedCornerShape(5.dp))
+                    .border(1.dp, colors.line, RoundedCornerShape(5.dp)),
+            ) {
+                Box(
+                    modifier = Modifier.fillMaxHeight()
+                        .fillMaxWidth((percent ?: 0f).coerceIn(0f, 1f))
+                        .background(
+                            if (failedMessage != null) Color(0xFFC62828) else colors.progress,
+                            RoundedCornerShape(5.dp),
+                        ),
                 )
             }
+            if (failedMessage != null) {
+                BasicText(
+                    "失敗：$failedMessage",
+                    style = TextStyle(color = Color(0xFFC62828), fontSize = 11.sp),
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        BasicText(
+            when {
+                task.status is TaskStatusUi.Running && percent != null ->
+                    "${(percent * 100).toInt()}%"
+                task.status is TaskStatusUi.Running ->
+                    "${task.transferred} bytes"
+                task.status is TaskStatusUi.Failed -> "失敗"
+                else -> task.status.label()
+            },
+            style = TextStyle(
+                color = if (failedMessage != null) Color(0xFFC62828) else colors.muted,
+                fontSize = 11.sp,
+            ),
+            modifier = Modifier.width(72.dp),
+        )
+        if (task.status is TaskStatusUi.Queued || task.status is TaskStatusUi.Running) {
+            Chip("取消", highlighted = false, onClick = { onCancelTask(task.id) })
         }
     }
 }

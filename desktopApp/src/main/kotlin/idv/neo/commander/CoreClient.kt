@@ -302,6 +302,9 @@ class CoreClient private constructor(private val handle: Long) : AutoCloseable {
     private val _tasks = MutableStateFlow<List<TaskUi>>(emptyList())
     val tasks: StateFlow<List<TaskUi>> = _tasks.asStateFlow()
 
+    private val _queuePaused = MutableStateFlow(false)
+    val queuePaused: StateFlow<Boolean> = _queuePaused.asStateFlow()
+
     private val _events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 64)
     val events: SharedFlow<CoreEvent> = _events.asSharedFlow()
 
@@ -354,7 +357,8 @@ class CoreClient private constructor(private val handle: Long) : AutoCloseable {
             is CoreEvent.TaskCancelled -> updateTask(event.id) {
                 it.copy(status = TaskStatusUi.Cancelled)
             }
-            CoreEvent.QueuePaused, CoreEvent.QueueResumed -> Unit
+            CoreEvent.QueuePaused -> _queuePaused.value = true
+            CoreEvent.QueueResumed -> _queuePaused.value = false
         }
     }
 
@@ -422,8 +426,11 @@ class CoreClient private constructor(private val handle: Long) : AutoCloseable {
     suspend fun cancel(id: Long): Result<List<Long>> =
         execute(buildJsonObject { put("CancelTask", buildJsonObject { put("id", id) }) })
 
-    suspend fun pause(): Result<List<Long>> = execute(JsonPrimitive("PauseQueue"))
-    suspend fun resume(): Result<List<Long>> = execute(JsonPrimitive("ResumeQueue"))
+    suspend fun pause(): Result<List<Long>> =
+        execute(JsonPrimitive("PauseQueue")).onSuccess { _queuePaused.value = true }
+
+    suspend fun resume(): Result<List<Long>> =
+        execute(JsonPrimitive("ResumeQueue")).onSuccess { _queuePaused.value = false }
     suspend fun restartAdb(): Result<List<Long>> = execute(JsonPrimitive("RestartAdbServer"))
 
     override fun close() {

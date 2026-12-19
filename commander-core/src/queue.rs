@@ -179,7 +179,22 @@ fn run_task(
         !cancel.load(Ordering::SeqCst)
     };
 
-    let result = execute(&task.snapshot.kind, &mut progress);
+    // A panic inside a backend (e.g. radb on a dropped device) must fail
+    // this task, not kill the worker and stall the whole queue silently.
+    let kind = task.snapshot.kind.clone();
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute(&kind, &mut progress)
+    })) {
+        Ok(result) => result,
+        Err(payload) => Err(crate::model::CoreError(format!(
+            "transfer panicked: {}",
+            payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown".into())
+        ))),
+    };
     match result {
         Ok((transferred, total)) => {
             task.snapshot.transferred = transferred;
