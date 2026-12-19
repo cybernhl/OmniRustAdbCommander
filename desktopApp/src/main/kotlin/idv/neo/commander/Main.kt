@@ -60,10 +60,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 
 // ---------------------------------------------------------------------------
@@ -212,6 +215,41 @@ private class PaneState(initial: Location) {
     fun selectedEntries(): List<FileEntryUi> = files.filter { it.name in selected }
 }
 
+/**
+ * 本機磁碟清單直接由 Kotlin 列（Windows: C:\ D:\ …），不依賴 native：
+ * native/ADB 沒起來時本機瀏覽照樣可用，跟 Total Commander 一樣先顯示
+ * 本機磁碟。Unix 的 listRoots 只有 /，補上 home 在前面。
+ */
+private fun kotlinLocalRoots(): List<String> {
+    val roots = File.listRoots().map { it.path }
+    if (Location.isWindows) {
+        return roots.ifEmpty { listOf("C:\\") }
+    }
+    val home = System.getProperty("user.home")?.takeIf { it.isNotEmpty() }
+    return (listOfNotNull(home) + roots).distinct().ifEmpty { listOf("/") }
+}
+
+/** native 不可用時的本機目錄列表 fallback（java.io.File 直接列）。 */
+private fun kotlinListLocalDir(path: String): List<FileEntryUi> {
+    val dir = File(path)
+    val children = dir.listFiles()
+        ?: throw IllegalStateException("無法讀取目錄（不存在或無權限）：$path")
+    return children
+        .map { file ->
+            FileEntryUi(
+                name = file.name,
+                size = if (file.isDirectory) 0L else file.length(),
+                modified = file.lastModified().takeIf { it > 0 }?.div(1000),
+                isDir = file.isDirectory,
+                isHidden = file.isHidden,
+            )
+        }
+        .sortedWith(
+            compareByDescending<FileEntryUi> { it.isDir }
+                .thenBy { it.name.lowercase() }
+        )
+}
+
 /** 拖放幾何：root 與兩窗格在 window 座標系的位置（plain holder，不觸發重組）。 */
 private class Geometry {
     var rootPos: Offset = Offset.Zero
@@ -227,17 +265,20 @@ private fun CommanderApp(
     val colors = LocalCommanderColors.current
     val scope = rememberCoroutineScope()
 
-    // native 載入失敗時 client = null，UI 顯示錯誤、窗格空，不 crash。
+    // native 載入失敗時 client = null：ADB/傳輸不可用，但本機磁碟瀏覽
+    // 走 Kotlin fallback 照常可用，不整台鎖死。
     val clientResult = remember { runCatching { CoreClient.create() } }
     val client = clientResult.getOrNull()
+    val nativeError = clientResult.exceptionOrNull()
     DisposableEffect(client) {
         onDispose { client?.close() }
     }
 
     var status by remember {
         mutableStateOf(
-            clientResult.exceptionOrNull()?.let { "native core 載入失敗：${it.message}" }
-                ?: "就緒"
+            nativeError?.let {
+                "native core 載入失敗（ADB/傳輸不可用，本機磁碟可正常瀏覽）：${it.message}"
+            } ?: "就緒"
         )
     }
     val devicesState: androidx.compose.runtime.State<List<DeviceInfoUi>> =
@@ -255,11 +296,14 @@ private fun CommanderApp(
             ?: remember { mutableStateOf(emptyList()) }
     val tasks by tasksState
 
-    // 預設位置等 localRoots 回來才定（Windows 第一個磁碟根目錄），
-    // home() 只是 roots 未到前的佔位，不再是 Windows 的預設。
-    val left = remember { PaneState(Location.home()) }
-    val right = remember { PaneState(Location.home()) }
-    var localRoots by remember { mutableStateOf<List<String>>(emptyList()) }
+    // 本機磁碟清單啟動立刻由 Kotlin 列好（不等 native）：左第一個磁碟根、
+    // 右第二個（沒有就同一個）。有裝置時右窗格再自動切 /sdcard。
+    val initialRoots = remember { kotlinLocalRoots() }
+    val left = remember { PaneState(Location.local(initialRoots.first())) }
+    val right = remember {
+        PaneState(Location.local(initialRoots.getOrNull(1) ?: initialRoots.first()))
+    }
+    var localRoots by remember { mutableStateOf(initialRoots) }
     var leftTouched by remember { mutableStateOf(false) }
     var rightTouched by remember { mutableStateOf(false) }
     var activePane by remember { mutableStateOf(0) }
@@ -278,13 +322,23 @@ private fun CommanderApp(
     fun pane(index: Int) = if (index == 0) left else right
 
     fun reload(index: Int) {
-        val c = client ?: run {
-            status = "native core 未載入，無法讀取目錄（磁碟機/裝置列不可用）"
-            return
-        }
         val target = pane(index)
+        val location = target.location
+        val c = client
         scope.launch {
-            c.listDir(target.location)
+            val result = when {
+                c != null -> c.listDir(location)
+                location.endpoint is Endpoint.Local ->
+                    withContext(Dispatchers.IO) {
+                        runCatching { kotlinListLocalDir(location.path) }
+                    }
+                else -> Result.failure(
+                    IllegalStateException(
+                        "native core 未載入，ADB 目錄不可用：${nativeError?.message}"
+                    )
+                )
+            }
+            result
                 .onSuccess { entries ->
                     target.files = entries
                     val names = entries.mapTo(HashSet()) { it.name }
@@ -300,6 +354,8 @@ private fun CommanderApp(
 
     /** 窗格自己的 ⟳：重讀該窗格，同時刷新裝置清單（插拔後靠這個）。 */
     fun reloadPane(index: Int) {
+        // 磁碟插拔（隨身碟等）靠 ⟳ 重列本機磁碟清單。
+        localRoots = kotlinLocalRoots()
         reload(index)
         client?.let { c ->
             scope.launch {
@@ -311,6 +367,7 @@ private fun CommanderApp(
     }
 
     fun reloadAll() {
+        localRoots = kotlinLocalRoots()
         reload(0); reload(1)
         client?.let { c ->
             scope.launch {
@@ -359,7 +416,7 @@ private fun CommanderApp(
     }
 
     fun enqueueTransfer(fromIndex: Int, names: List<String>, move: Boolean) {
-        val c = client ?: run { status = "native core 未載入，無法傳輸"; return }
+        val c = client ?: run { status = "native core 未載入，無法傳輸：${nativeError?.message}"; return }
         if (names.isEmpty()) {
             status = "先選檔案或資料夾再按 ${if (move) "F6" else "F5"}"
             return
@@ -386,7 +443,7 @@ private fun CommanderApp(
     }
 
     fun confirmMkdir() {
-        val c = client ?: run { status = "native core 未載入"; showMkdir = false; return }
+        val c = client ?: run { status = "native core 未載入，無法建立資料夾：${nativeError?.message}"; showMkdir = false; return }
         val name = mkdirName.trim()
         if (name.isEmpty() || name.contains('/') || name.contains('\\')) {
             status = "資料夾名稱不合法：$name"
@@ -402,7 +459,7 @@ private fun CommanderApp(
     }
 
     fun confirmDelete() {
-        val c = client ?: run { status = "native core 未載入"; showDelete = false; return }
+        val c = client ?: run { status = "native core 未載入，無法刪除：${nativeError?.message}"; showDelete = false; return }
         val target = pane(activePane)
         val names = target.selectedEntries().map { it.name }
         val base = target.location
@@ -437,20 +494,15 @@ private fun CommanderApp(
     }
 
     LaunchedEffect(client) {
+        // 本機列表不等 native：client 為 null 也先把兩窗格列出來。
+        reloadAll()
         if (client != null) {
+            // native 磁碟清單只當備援合併（Kotlin 清單已先顯示），
+            // 不再決定預設位置、失敗也不蓋掉本機瀏覽。
             client.localRoots()
                 .onSuccess { roots ->
-                    localRoots = roots
-                    // 左窗格第一個磁碟根目錄；右窗格第二個（沒有就同一個），
-                    // 但右窗格已被裝置 /sdcard 佔用或使用者動過就不搶。
-                    if (!leftTouched) roots.firstOrNull()?.let { left.location = Location.local(it) }
-                    if (!rightTouched && right.location.endpoint is Endpoint.Local) {
-                        (roots.getOrNull(1) ?: roots.firstOrNull())
-                            ?.let { right.location = Location.local(it) }
-                    }
+                    localRoots = (localRoots + roots).distinct()
                 }
-                .onFailure { status = "讀取本機磁碟機失敗：${it.message}" }
-            reloadAll()
             client.refreshTasks()
         }
     }
@@ -555,7 +607,7 @@ private fun CommanderApp(
             QueuePanel(
                 tasks,
                 onRestartAdb = {
-                    val c = client ?: run { status = "native core 未載入，無法重啟 ADB server"; return@QueuePanel }
+                    val c = client ?: run { status = "native core 未載入，無法重啟 ADB server：${nativeError?.message}"; return@QueuePanel }
                     scope.launch {
                         status = "重啟 ADB server 中…"
                         c.restartAdb()
@@ -694,7 +746,7 @@ private fun PaneDriveBar(
     ) {
         if (localRoots.isEmpty() && devices.isEmpty()) {
             BasicText(
-                "（無磁碟機清單：native core 未載入或尚未讀取）",
+                "（無磁碟機清單）",
                 style = TextStyle(color = colors.muted, fontSize = 11.sp),
             )
         }

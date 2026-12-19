@@ -17,19 +17,32 @@ object NativeCore {
     fun ensureLoaded() {
         if (loaded) return
         val libName = System.mapLibraryName("commander_jni")
+        // 啟動方式不同 working dir 就不同（專案根 / desktopApp / IDE），
+        // 候選路徑把常見相對位置都列上；gradle run 會用系統屬性指定。
         val candidates = buildList {
             System.getProperty("commander.native.dir")?.let { add(File(it, libName)) }
             add(File("native", libName))
-            add(File("../target/release", libName))
+            add(File("desktopApp/build/native", libName))
+            add(File("build/native", libName))
+            add(File("../desktopApp/build/native", libName))
             add(File("target/release", libName))
-        }
+            add(File("../target/release", libName))
+            add(File("../../target/release", libName))
+        }.distinctBy { it.absolutePath }
         val found = candidates.firstOrNull { it.isFile }
             ?: throw IllegalStateException(
-                "找不到 native library $libName（找過：${candidates.joinToString { it.path }}）。" +
+                "找不到 native library $libName（找過：" +
+                    candidates.joinToString { it.absolutePath } + "）。" +
                     "請先在專案根目錄跑 cargo build -p commander-jni --release，" +
                     "或用 gradle :desktopApp:run 啟動（會自動建置並載入）。"
             )
-        System.load(found.absolutePath)
+        try {
+            System.load(found.absolutePath)
+        } catch (e: Throwable) {
+            throw IllegalStateException(
+                "native library 載入失敗 ${found.absolutePath}：${e.message}", e
+            )
+        }
         loaded = true
     }
 
