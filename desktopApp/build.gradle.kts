@@ -53,9 +53,12 @@ val buildNativeCore by tasks.registering(Exec::class) {
     }
 }
 
-tasks.named<JavaExec>("run") {
-    dependsOn(buildNativeCore)
-    systemProperty("commander.native.dir", nativeDir.get().asFile.absolutePath)
+// Compose Desktop 的 run task 是延遲註冊的，configureEach 等它出現再接。
+tasks.withType<JavaExec>().configureEach {
+    if (name == "run") {
+        dependsOn(buildNativeCore)
+        systemProperty("commander.native.dir", nativeDir.get().asFile.absolutePath)
+    }
 }
 
 compose.desktop {
