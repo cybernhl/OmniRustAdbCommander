@@ -13,6 +13,7 @@ pub mod model;
 pub mod queue;
 pub mod session;
 
+pub use backend::local_roots;
 pub use model::{
     Command, CoreError, CoreResult, DeviceInfo, Endpoint, Event, FileEntry, Location, TaskId,
     TaskKind, TaskSnapshot, TaskStatus,

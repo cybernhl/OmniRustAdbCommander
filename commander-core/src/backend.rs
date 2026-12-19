@@ -268,3 +268,26 @@ pub fn list_devices() -> CoreResult<Vec<DeviceInfo>> {
         })
         .collect())
 }
+
+/// Local filesystem roots a UI should offer as drive slots: existing
+/// Windows drive letters (`C:\`, `D:\`, ...), or home + `/` elsewhere.
+pub fn local_roots() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        (b'A'..=b'Z')
+            .map(|letter| format!("{}:\\", letter as char))
+            .filter(|root| std::path::Path::new(root).exists())
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut roots = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                roots.push(home);
+            }
+        }
+        roots.push("/".to_string());
+        roots
+    }
+}

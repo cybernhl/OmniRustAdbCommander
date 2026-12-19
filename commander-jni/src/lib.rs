@@ -8,7 +8,7 @@
 //!
 //! Kotlin side: `idv.neo.commander.NativeCore`.
 
-use commander_core::{Command, Event, Location, Session};
+use commander_core::{local_roots, Command, Event, Location, Session};
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jlong, jstring};
 use jni::JNIEnv;
@@ -123,6 +123,15 @@ pub extern "system" fn Java_idv_neo_commander_NativeCore_nativeDevices(
     })()
     .unwrap_or_else(err_json);
     to_jstring(&mut env, reply)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_idv_neo_commander_NativeCore_nativeLocalRoots(
+    mut env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+) -> jstring {
+    to_jstring(&mut env, ok_json(local_roots()))
 }
 
 #[no_mangle]
