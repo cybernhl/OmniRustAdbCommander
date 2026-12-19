@@ -33,7 +33,15 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: compile desktopApp
-        run: sh gradlew :desktopApp:compileKotlin --stacktrace
+        run: |
+          set +e
+          sh gradlew :desktopApp:compileKotlin --console=plain > /tmp/gradle.log 2>&1
+          code=$?
+          tail -60 /tmp/gradle.log
+          if [ $code -ne 0 ]; then
+            grep -E "^e: |error:|What went wrong" -A 3 /tmp/gradle.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit $code
 
   jni-smoke:
     runs-on: ubuntu-latest
