@@ -346,7 +346,7 @@ pub extern "system" fn FsStatusInfoW(
 
 #[no_mangle]
 pub extern "system" fn FsGetDefRootName(root_name: *mut u8, max_len: i32) {
-    let name = b"ADB Devices";
+    let name = b"External Android Device";
     if root_name.is_null() || max_len <= 0 {
         return;
     }

@@ -1,6 +1,6 @@
 [plugininstall]
-description=ADB Devices - Android devices via ADB (radb) as Total Commander folders
-descriptionCHT=ADB Devices - 經 ADB 把 Android 裝置變成 Total Commander 資料夾
+description=External Android Device - Android devices via ADB (radb) as Total Commander folders
+descriptionCHT=External Android Device - 經 ADB 把 Android 裝置變成 Total Commander 資料夾
 type=wfx
 file=OmniAdb.wfx
 defaultdir=OmniAdb

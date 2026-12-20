@@ -1,7 +1,7 @@
 # OmniAdb WFX plugin for Total Commander
 
 Android devices appear as folders in TC's Network Neighborhood
-(`\\ADB Devices\<serial>\sdcard\...`). TC's own dual panes, F5/F6
+(`\\External Android Device\<serial>\sdcard\...`). TC's own dual panes, F5/F6
 dialogs and F2 Queue drive transfers; the plugin delegates to
 commander-core (radb blocking API with per-chunk progress wired to
 TC's ProgressProc, abort included).
