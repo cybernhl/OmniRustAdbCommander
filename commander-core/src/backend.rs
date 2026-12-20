@@ -143,7 +143,12 @@ pub struct AdbBackend {
 
 impl AdbBackend {
     fn device(&self) -> radb::blocking::AdbDevice {
-        radb::blocking::AdbClient::default().device(self.serial.clone())
+        // Opt-in sync transfer timeout: a stuck push/pull fails after
+        // 30s instead of locking the local file forever. Scoped to
+        // transfers only; shell/logcat streams stay timeout-free.
+        radb::blocking::AdbClient::default()
+            .device(self.serial.clone())
+            .with_transfer_io_timeout(Some(std::time::Duration::from_secs(30)))
     }
 }
 
