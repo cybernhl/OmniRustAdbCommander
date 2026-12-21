@@ -1,6 +1,7 @@
 [workspace]
 members = [
-    "app-ui",
+    "shared",
+    "app",
     "explorer-core",
     "queue",
     "backend",

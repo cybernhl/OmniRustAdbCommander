@@ -1,0 +1,10 @@
+[package]
+name = "OmniRustAdbCommander"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+shared = { path = "../shared" }
+eframe = "0.29"
+tokio = { workspace = true, features = ["full"] }
+anyhow = { workspace = true }

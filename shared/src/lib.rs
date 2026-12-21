@@ -49,7 +49,7 @@ struct TransferDialog {
     is_move: bool,
 }
 
-struct AdbExplorerApp {
+pub struct AdbExplorerApp {
     devices: Vec<String>,
     local_drives: Vec<(String, String)>,
     left_pane: PaneState,
@@ -110,7 +110,7 @@ fn setup_custom_fonts(ctx: &egui::Context) {
 }
 
 impl AdbExplorerApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_custom_fonts(&cc.egui_ctx);
         let (tx, rx) = channel();
 
@@ -379,7 +379,6 @@ fn truncate_text(text: &str, max_len: usize) -> String {
     if char_count <= max_len {
         text.to_string()
     } else {
-        // 中間截斷，保留開頭與後半部
         let keep_start = (max_len / 2).max(1);
         let keep_end = (max_len - keep_start - 3).max(1);
         let start: String = text.chars().take(keep_start).collect();
@@ -467,7 +466,6 @@ impl AdbExplorerApp {
                     PaneType::Adb(_) => "ADB".to_string(),
                 };
 
-                // 按下 spinner 顯示全部 (代號顯示在 spinner 上)
                 ui.menu_button(format!("{} v", drive_letter), |ui| {
                     ui.label("Local Drives:");
                     for (root, label) in self.local_drives.clone() {
@@ -503,13 +501,11 @@ impl AdbExplorerApp {
                     PaneType::Adb(serial) => format!("[{}]", serial),
                 };
 
-                // 名稱顯示在打X的地方 (靠右側)
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(volume_label).strong());
                 });
             });
 
-            // 快速磁碟按鈕 (Row 2) - 只有顯示目前選中的
             ui.horizontal(|ui| {
                 if matches!(current_type, PaneType::Local) {
                     let active_drive = current_path.chars().next().unwrap_or('C').to_ascii_lowercase();
@@ -518,7 +514,6 @@ impl AdbExplorerApp {
                 }
             });
 
-            // PATH BAR (Row 3)
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&current_path).strong().color(egui::Color32::DARK_BLUE));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -615,7 +610,7 @@ impl AdbExplorerApp {
             egui::Window::new("New Folder").show(ctx, |ui| {
                 ui.text_edit_singleline(&mut current_input);
                 if ui.button("Create").clicked() {
-                    let _ = side; // Implement mkdir
+                    let _ = side;
                     self.new_folder_dialog = None;
                 }
                 if ui.button("Cancel").clicked() { self.new_folder_dialog = None; }
@@ -669,15 +664,4 @@ impl AdbExplorerApp {
                 });
             });
     }
-}
-
-#[tokio::main]
-async fn main() -> Result<(), eframe::Error> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 900.0])
-            .with_title("OmniRustAdbCommander"),
-        ..Default::default()
-    };
-    eframe::run_native("OmniRustAdbCommander", options, Box::new(|cc| { Ok(Box::new(AdbExplorerApp::new(cc))) }))
 }
