@@ -77,4 +77,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "OmniRustAdbCommander"
-include(":app")
+include(":app", ":shared")
