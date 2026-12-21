@@ -31,16 +31,28 @@ dependencies {
 // 建 Rust cdylib 並複製到 build/native；只有 run 需要，compileKotlin 不依賴
 // （CI 的 compile job 沒裝 Rust 也要能編 Kotlin）。
 val nativeDir = layout.buildDirectory.dir("native")
-val isWindows = System.getProperty("os.name").lowercase().contains("windows")
+val osName = System.getProperty("os.name").lowercase()
+val isWindows = osName.contains("windows")
+val isMac = osName.contains("mac") || osName.contains("darwin")
+val isLinux = osName.contains("linux")
+
 val nativeLibName = when {
     isWindows -> "commander_jni.dll"
-    System.getProperty("os.name").lowercase().contains("mac") -> "libcommander_jni.dylib"
+    isMac -> "libcommander_jni.dylib"
     else -> "libcommander_jni.so"
+}
+
+// 依 Host OS 判斷並搜尋對應平台的 cargo 執行檔 (支援系統 PATH 及 ~/.cargo/bin 預設路徑)
+val cargoExec = run {
+    val userHome = System.getProperty("user.home")
+    val defaultName = if (isWindows) "cargo.exe" else "cargo"
+    val cargoInHome = File(userHome, ".cargo/bin/$defaultName")
+    if (cargoInHome.exists()) cargoInHome.absolutePath else defaultName
 }
 
 val buildNativeCore by tasks.registering(Exec::class) {
     workingDir = rootProject.projectDir
-    executable = if (isWindows) "cargo.exe" else "cargo"
+    executable = cargoExec
     args("build", "-p", "commander-jni", "--release")
 }
 
