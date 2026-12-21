@@ -52,6 +52,6 @@ DerivedData/
 node_modules/
 
 # native DLL copied for packaging (built by buildNativeCore)
-desktopApp/resources/common/*.dll
-desktopApp/resources/common/*.so
-desktopApp/resources/common/*.dylib
+app/resources/common/*.dll
+app/resources/common/*.so
+app/resources/common/*.dylib
