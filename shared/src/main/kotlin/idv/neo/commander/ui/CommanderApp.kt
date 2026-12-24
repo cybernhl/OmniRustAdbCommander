@@ -129,10 +129,13 @@ fun CommanderApp(
         client?.queuePaused?.collectAsState()
             ?: remember { mutableStateOf(false) }
     val queuePaused by queuePausedState
-    // 佇列浮動視窗（TC Background Transfer Manager）：有任務浮在右下角，
-    // 可收合/隱藏；隱藏後有新任務進來自動再出現。清除已完成只是 UI 隱藏。
+    // 兩個浮動視窗（TC 形態）：傳輸進度視窗 + 佇列清單視窗，各自可拖曳
+    // 移動（拖標題列，位置記在本機狀態）、可獨立隱藏；隱藏後有新任務
+    // 進來自動再出現。清除已完成只是 UI 隱藏。
+    var progressHidden by remember { mutableStateOf(false) }
     var queueHidden by remember { mutableStateOf(false) }
-    var queueCollapsed by remember { mutableStateOf(false) }
+    var progressOffset by remember { mutableStateOf(IntOffset.Zero) }
+    var queueOffset by remember { mutableStateOf(IntOffset.Zero) }
     var clearedTaskIds by remember { mutableStateOf(emptySet<Long>()) }
     var lastSeenTaskId by remember { mutableStateOf(0L) }
     // 順序照 core snapshot（history→running→pending），+/- 排序才看得出來。
@@ -141,8 +144,8 @@ fun CommanderApp(
         val maxId = tasks.maxOfOrNull { it.id } ?: 0L
         if (maxId > lastSeenTaskId) {
             lastSeenTaskId = maxId
+            progressHidden = false
             queueHidden = false
-            queueCollapsed = false
         }
     }
 
@@ -841,6 +844,12 @@ fun CommanderApp(
                     style = TextStyle(color = colors.muted, fontSize = 11.sp),
                     modifier = Modifier.weight(1f),
                 )
+                if (progressHidden && visibleTasks.isNotEmpty()) {
+                    Chip("顯示傳輸進度", highlighted = false) {
+                        progressHidden = false
+                    }
+                    Spacer(Modifier.width(4.dp))
+                }
                 if (queueHidden && visibleTasks.isNotEmpty()) {
                     Chip("顯示傳輸佇列 (${visibleTasks.size})", highlighted = false) {
                         queueHidden = false
@@ -897,72 +906,106 @@ fun CommanderApp(
             )
         }
 
-        // 佇列浮動視窗：overlay 在右下角，不擠壓窗格（TC BTM 風格）。
-        if (!queueHidden && visibleTasks.isNotEmpty()) {
-            QueueFloatingWindow(
-                tasks = visibleTasks,
-                paused = queuePaused,
-                collapsed = queueCollapsed,
-                speedLimitKbps = speedLimitKbps,
-                onToggleCollapsed = { queueCollapsed = !queueCollapsed },
-                onHide = { queueHidden = true },
-                onPauseResume = {
-                    val c = client ?: run {
-                        status = "native core 未載入，無法控制佇列：${nativeError?.message}"
-                        return@QueueFloatingWindow
-                    }
+        // 傳輸進度視窗 + 佇列清單視窗：兩個獨立浮動視窗（TC 形態），
+        // 拖標題列移動、各自隱藏，不擠壓窗格。
+        if (visibleTasks.isNotEmpty()) {
+            val onPauseResume: () -> Unit = {
+                val c = client
+                if (c == null) {
+                    status = "native core 未載入，無法控制佇列：${nativeError?.message}"
+                } else {
                     scope.launch {
                         val result = if (queuePaused) c.resume() else c.pause()
                         result.onFailure {
                             status = "佇列控制失敗：${it.message}"
                         }
                     }
-                },
-                onCancelTask = { id ->
-                    val c = client ?: return@QueueFloatingWindow
+                }
+            }
+            val onCancelTask: (Long) -> Unit = { id ->
+                val c = client
+                if (c != null) {
                     scope.launch {
                         c.cancel(id).onFailure { status = "取消任務 $id 失敗：${it.message}" }
                     }
-                },
-                onMoveTask = { id, up ->
-                    val c = client ?: run {
-                        status = "native core 未載入，無法調整佇列順序：${nativeError?.message}"
-                        return@QueueFloatingWindow
-                    }
-                    scope.launch {
-                        c.moveTask(id, up)
-                            .onSuccess { c.refreshTasks() }
-                            .onFailure { status = "調整佇列順序失敗：${it.message}" }
-                    }
-                },
-                onSetSpeedLimit = { kbps ->
-                    val c = client ?: run {
-                        status = "native core 未載入，本機 fallback 傳輸不支援速度限制"
-                        return@QueueFloatingWindow
-                    }
-                    scope.launch {
-                        c.setSpeedLimit(kbps)
-                            .onSuccess {
-                                speedLimitKbps = kbps
-                                status = if (kbps == null) "速度限制已解除"
-                                else "速度限制：$kbps KB/秒"
+                }
+            }
+            if (!progressHidden) {
+                TransferProgressWindow(
+                    tasks = visibleTasks,
+                    paused = queuePaused,
+                    speedLimitKbps = speedLimitKbps,
+                    onPauseResume = onPauseResume,
+                    onCancelTask = onCancelTask,
+                    onSetSpeedLimit = { kbps ->
+                        val c = client
+                        if (c == null) {
+                            status = "native core 未載入，本機 fallback 傳輸不支援速度限制"
+                        } else {
+                            scope.launch {
+                                c.setSpeedLimit(kbps)
+                                    .onSuccess {
+                                        speedLimitKbps = kbps
+                                        status = if (kbps == null) "速度限制已解除"
+                                        else "速度限制：$kbps KB/秒"
+                                    }
+                                    .onFailure { status = "設定速度限制失敗：${it.message}" }
                             }
-                            .onFailure { status = "設定速度限制失敗：${it.message}" }
-                    }
-                },
-                onClearFinished = {
-                    clearedTaskIds = clearedTaskIds + visibleTasks
-                        .filter {
-                            it.status is TaskStatusUi.Finished ||
-                                it.status is TaskStatusUi.Failed ||
-                                it.status is TaskStatusUi.Cancelled
                         }
-                        .map { it.id }
-                },
-                modifier = Modifier.align(Alignment.BottomEnd)
-                    .padding(end = 10.dp, bottom = 64.dp)
-                    .width(470.dp),
-            )
+                    },
+                    onHide = { progressHidden = true },
+                    onDrag = { drag ->
+                        progressOffset = IntOffset(
+                            progressOffset.x + drag.x.toInt(),
+                            progressOffset.y + drag.y.toInt(),
+                        )
+                    },
+                    modifier = Modifier.align(Alignment.BottomEnd)
+                        .offset { progressOffset }
+                        .padding(end = 10.dp, bottom = 64.dp)
+                        .width(430.dp),
+                )
+            }
+            if (!queueHidden) {
+                QueueListWindow(
+                    tasks = visibleTasks,
+                    paused = queuePaused,
+                    onPauseResume = onPauseResume,
+                    onCancelTask = onCancelTask,
+                    onMoveTask = { id, up ->
+                        val c = client
+                        if (c == null) {
+                            status = "native core 未載入，無法調整佇列順序：${nativeError?.message}"
+                        } else {
+                            scope.launch {
+                                c.moveTask(id, up)
+                                    .onSuccess { c.refreshTasks() }
+                                    .onFailure { status = "調整佇列順序失敗：${it.message}" }
+                            }
+                        }
+                    },
+                    onClearFinished = {
+                        clearedTaskIds = clearedTaskIds + visibleTasks
+                            .filter {
+                                it.status is TaskStatusUi.Finished ||
+                                    it.status is TaskStatusUi.Failed ||
+                                    it.status is TaskStatusUi.Cancelled
+                            }
+                            .map { it.id }
+                    },
+                    onHide = { queueHidden = true },
+                    onDrag = { drag ->
+                        queueOffset = IntOffset(
+                            queueOffset.x + drag.x.toInt(),
+                            queueOffset.y + drag.y.toInt(),
+                        )
+                    },
+                    modifier = Modifier.align(Alignment.BottomStart)
+                        .offset { queueOffset }
+                        .padding(start = 10.dp, bottom = 64.dp)
+                        .width(470.dp),
+                )
+            }
         }
 
         if (showMkdir) {
