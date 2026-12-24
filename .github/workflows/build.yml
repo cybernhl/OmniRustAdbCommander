@@ -95,8 +95,10 @@ jobs:
           - os: ubuntu-latest
             artifact: OmniCommander-linux
           # macos-latest 連續多次拿不到 runner（not acquired by Runner，
-          # run 51582666671 及 12/21 多次），改釘 macos-14（arm64 穩定池）。
-          - os: macos-14
+          # run 51582666671 及 12/21 多次）；macos-14 已退役不支援
+          # （configuration 'macos-14-arm64-us-default' is not supported），
+          # 改釘 macos-15（arm64）。
+          - os: macos-15
             artifact: OmniCommander-macos
     runs-on: ${{ matrix.os }}
     steps:
