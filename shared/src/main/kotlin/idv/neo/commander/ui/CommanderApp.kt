@@ -280,58 +280,95 @@ fun CommanderApp(
         status = "已選 ${target.selected.size} 個項目"
     }
 
-    /**
-     * 直接傳輸（拖放、右鍵複製/移動/添加到佇列）：目的固定另一窗格，
-     * 但一樣先做覆蓋檢查（TC 行為），衝突逐一跳對話框。
-     */
-    fun enqueueTransfer(fromIndex: Int, names: List<String>, move: Boolean, viaQueue: Boolean = false) {
-        if (names.isEmpty()) {
-            status = "先選檔案或資料夾再按 ${if (move) "F6" else "F5"}"
+    /** 覆蓋檢查通過後真正加入佇列（附加走本機直接執行，不進佇列）。 */
+    suspend fun enqueueApproved(
+        srcLocation: Location,
+        dstLocation: Location,
+        approved: List<ApprovedTransfer>,
+        move: Boolean,
+        viaQueue: Boolean,
+        skipped: Int,
+        overwriteCheckSkipped: Boolean,
+    ) {
+        val verb = if (move) "移動" else "複製"
+        if (approved.isEmpty()) {
+            status = "沒有要${verb}的項目（跳過 $skipped 個）"
             return
         }
-        val entries = pane(fromIndex).files.filter { it.name in names }
-        startTransfer(
-            fromIndex, entries, move,
-            pane(1 - fromIndex).location, viaQueue, OverwritePolicy.Ask,
-        )
-    }
-
-    /** F5/F6：先開 TC 傳輸對話框（目的可編輯、遮罩、選項），確定才傳。 */
-    fun requestTransferDialog(fromIndex: Int, move: Boolean) {
-        val entries = pane(fromIndex).selectedEntries()
-        if (entries.isEmpty()) {
-            status = "先選檔案或資料夾再按 ${if (move) "F6" else "F5"}"
+        val appendItems = approved.filter { it.append }
+        val normalItems = approved.filterNot { it.append }
+        var failure: String? = null
+        if (appendItems.isNotEmpty()) {
+            failure = withContext(Dispatchers.IO) {
+                var error: String? = null
+                for (item in appendItems) {
+                    runCatching {
+                        kotlinAppendLocal(
+                            File(srcLocation.path, item.entry.name),
+                            File(dstLocation.path, item.entry.name),
+                            move,
+                        )
+                    }.onFailure { error = "${item.entry.name}：${it.message}" }
+                }
+                error
+            }
+        }
+        val c = client
+        if (c == null) {
+            // 本機對本機不依賴 native：Kotlin 直接複製/移動。
+            // 牽涉 ADB 才需要 native core。
+            if (normalItems.isNotEmpty() &&
+                (srcLocation.endpoint !is Endpoint.Local ||
+                    dstLocation.endpoint !is Endpoint.Local)
+            ) {
+                status = "ADB 傳輸需要 native core，但載入失敗：${nativeError?.message}"
+                return
+            }
+            if (normalItems.isNotEmpty()) {
+                val copyFailure = withContext(Dispatchers.IO) {
+                    var error: String? = null
+                    for (item in normalItems) {
+                        runCatching {
+                            kotlinCopyLocal(
+                                File(srcLocation.path, item.entry.name),
+                                File(dstLocation.path),
+                                move,
+                                item.dstName,
+                            )
+                        }.onFailure { error = "${item.entry.name}：${it.message}" }
+                    }
+                    error
+                }
+                if (failure == null) failure = copyFailure
+            }
+            status = failure?.let { "${verb}失敗：$it" }
+                ?: "已${verb}：${approved.size} 個項目 → ${dstLocation.display()}" +
+                (if (skipped > 0) "（跳過 $skipped 個）" else "")
+            reload(0); reload(1)
             return
         }
-        val dst = pane(1 - fromIndex).location
-        transferFrom = fromIndex
-        transferEntries = entries
-        transferMove = move
-        transferDstEndpoint = dst.endpoint
-        transferDstText = dst.path
-        transferMask = "*.*"
-        transferPolicy = OverwritePolicy.Ask
-    }
-
-    fun confirmTransferDialog(viaQueue: Boolean) {
-        val fromIndex = transferFrom ?: return
-        val dstPath = transferDstText.trim()
-        if (dstPath.isEmpty()) {
-            status = "目的路徑不能空白"
-            return
+        var taskCount = 0
+        for (item in normalItems) {
+            val result = if (move) {
+                c.enqueueMove(srcLocation.join(item.entry.name), dstLocation, item.dstName)
+            } else {
+                c.enqueueCopy(srcLocation.join(item.entry.name), dstLocation, item.dstName)
+            }
+            result
+                .onSuccess { taskCount += it.size }
+                .onFailure { if (failure == null) failure = it.message }
         }
-        val filtered = transferEntries.filter {
-            matchesMask(it.name, it.isDir, transferMask)
+        if (viaQueue) queueHidden = false
+        status = failure?.let { "加入佇列失敗：$it" }
+            ?: (if (viaQueue) "已添加到傳輸佇列（排在現有任務之後依序傳）：" else "已加入佇列：") +
+            "${normalItems.size} 個項目${if (move) "（移動）" else ""} → " +
+            "${dstLocation.display()}（$taskCount 個任務）" +
+            (if (appendItems.isNotEmpty()) "，附加 ${appendItems.size} 個（本機直接執行）" else "") +
+            (if (skipped > 0) "，跳過 $skipped 個" else "") +
+            (if (overwriteCheckSkipped) "；目的清單讀不到，覆蓋檢查略過" else "")
+        if (appendItems.isNotEmpty()) {
+            reload(0); reload(1)
         }
-        if (filtered.isEmpty()) {
-            status = "檔案類型遮罩「$transferMask」沒有符合的檔案，改一下再確定"
-            return
-        }
-        transferFrom = null
-        startTransfer(
-            fromIndex, filtered, transferMove,
-            Location(transferDstEndpoint, dstPath), viaQueue, transferPolicy,
-        )
     }
 
     /**
@@ -447,95 +484,58 @@ fun CommanderApp(
         }
     }
 
-    /** 覆蓋檢查通過後真正加入佇列（附加走本機直接執行，不進佇列）。 */
-    suspend fun enqueueApproved(
-        srcLocation: Location,
-        dstLocation: Location,
-        approved: List<ApprovedTransfer>,
-        move: Boolean,
-        viaQueue: Boolean,
-        skipped: Int,
-        overwriteCheckSkipped: Boolean,
-    ) {
-        val verb = if (move) "移動" else "複製"
-        if (approved.isEmpty()) {
-            status = "沒有要${verb}的項目（跳過 $skipped 個）"
+    /**
+     * 直接傳輸（拖放、右鍵複製/移動/添加到佇列）：目的固定另一窗格，
+     * 但一樣先做覆蓋檢查（TC 行為），衝突逐一跳對話框。
+     */
+    fun enqueueTransfer(fromIndex: Int, names: List<String>, move: Boolean, viaQueue: Boolean = false) {
+        if (names.isEmpty()) {
+            status = "先選檔案或資料夾再按 ${if (move) "F6" else "F5"}"
             return
         }
-        val appendItems = approved.filter { it.append }
-        val normalItems = approved.filterNot { it.append }
-        var failure: String? = null
-        if (appendItems.isNotEmpty()) {
-            failure = withContext(Dispatchers.IO) {
-                var error: String? = null
-                for (item in appendItems) {
-                    runCatching {
-                        kotlinAppendLocal(
-                            File(srcLocation.path, item.entry.name),
-                            File(dstLocation.path, item.entry.name),
-                            move,
-                        )
-                    }.onFailure { error = "${item.entry.name}：${it.message}" }
-                }
-                error
-            }
-        }
-        val c = client
-        if (c == null) {
-            // 本機對本機不依賴 native：Kotlin 直接複製/移動。
-            // 牽涉 ADB 才需要 native core。
-            if (normalItems.isNotEmpty() &&
-                (srcLocation.endpoint !is Endpoint.Local ||
-                    dstLocation.endpoint !is Endpoint.Local)
-            ) {
-                status = "ADB 傳輸需要 native core，但載入失敗：${nativeError?.message}"
-                return
-            }
-            if (normalItems.isNotEmpty()) {
-                val copyFailure = withContext(Dispatchers.IO) {
-                    var error: String? = null
-                    for (item in normalItems) {
-                        runCatching {
-                            kotlinCopyLocal(
-                                File(srcLocation.path, item.entry.name),
-                                File(dstLocation.path),
-                                move,
-                                item.dstName,
-                            )
-                        }.onFailure { error = "${item.entry.name}：${it.message}" }
-                    }
-                    error
-                }
-                if (failure == null) failure = copyFailure
-            }
-            status = failure?.let { "${verb}失敗：$it" }
-                ?: "已${verb}：${approved.size} 個項目 → ${dstLocation.display()}" +
-                (if (skipped > 0) "（跳過 $skipped 個）" else "")
-            reload(0); reload(1)
+        val entries = pane(fromIndex).files.filter { it.name in names }
+        startTransfer(
+            fromIndex, entries, move,
+            pane(1 - fromIndex).location, viaQueue, OverwritePolicy.Ask,
+        )
+    }
+
+    /** F5/F6：先開 TC 傳輸對話框（目的可編輯、遮罩、選項），確定才傳。 */
+    fun requestTransferDialog(fromIndex: Int, move: Boolean) {
+        val entries = pane(fromIndex).selectedEntries()
+        if (entries.isEmpty()) {
+            status = "先選檔案或資料夾再按 ${if (move) "F6" else "F5"}"
             return
         }
-        var taskCount = 0
-        for (item in normalItems) {
-            val result = if (move) {
-                c.enqueueMove(srcLocation.join(item.entry.name), dstLocation, item.dstName)
-            } else {
-                c.enqueueCopy(srcLocation.join(item.entry.name), dstLocation, item.dstName)
-            }
-            result
-                .onSuccess { taskCount += it.size }
-                .onFailure { if (failure == null) failure = it.message }
+        val dst = pane(1 - fromIndex).location
+        transferFrom = fromIndex
+        transferEntries = entries
+        transferMove = move
+        transferDstEndpoint = dst.endpoint
+        transferDstText = dst.path
+        transferMask = "*.*"
+        transferPolicy = OverwritePolicy.Ask
+    }
+
+    fun confirmTransferDialog(viaQueue: Boolean) {
+        val fromIndex = transferFrom ?: return
+        val dstPath = transferDstText.trim()
+        if (dstPath.isEmpty()) {
+            status = "目的路徑不能空白"
+            return
         }
-        if (viaQueue) queueHidden = false
-        status = failure?.let { "加入佇列失敗：$it" }
-            ?: (if (viaQueue) "已添加到傳輸佇列（排在現有任務之後依序傳）：" else "已加入佇列：") +
-            "${normalItems.size} 個項目${if (move) "（移動）" else ""} → " +
-            "${dstLocation.display()}（$taskCount 個任務）" +
-            (if (appendItems.isNotEmpty()) "，附加 ${appendItems.size} 個（本機直接執行）" else "") +
-            (if (skipped > 0) "，跳過 $skipped 個" else "") +
-            (if (overwriteCheckSkipped) "；目的清單讀不到，覆蓋檢查略過" else "")
-        if (appendItems.isNotEmpty()) {
-            reload(0); reload(1)
+        val filtered = transferEntries.filter {
+            matchesMask(it.name, it.isDir, transferMask)
         }
+        if (filtered.isEmpty()) {
+            status = "檔案類型遮罩「$transferMask」沒有符合的檔案，改一下再確定"
+            return
+        }
+        transferFrom = null
+        startTransfer(
+            fromIndex, filtered, transferMove,
+            Location(transferDstEndpoint, dstPath), viaQueue, transferPolicy,
+        )
     }
 
     fun confirmMkdir() {
