@@ -59,6 +59,7 @@ mod tests {
             .execute(Command::EnqueueCopy {
                 src: Location::local(src_dir.join("a.bin").to_string_lossy()),
                 dst_dir: Location::local(dst_dir.to_string_lossy()),
+                dst_name: None,
             })
             .unwrap();
         assert_eq!(ids.len(), 1);
@@ -85,6 +86,7 @@ mod tests {
             .execute(Command::EnqueueCopy {
                 src: Location::local(src_dir.to_string_lossy()),
                 dst_dir: Location::local(dst_dir.to_string_lossy()),
+                dst_name: None,
             })
             .unwrap();
         // mkdir root, mkdir sub, copy b.txt, copy c.txt (order may vary by
@@ -121,6 +123,7 @@ mod tests {
             .execute(Command::EnqueueMove {
                 src: Location::local(src_dir.to_string_lossy()),
                 dst_dir: Location::local(dst_dir.to_string_lossy()),
+                dst_name: None,
             })
             .unwrap();
         wait_finished(&rx, ids.len());
@@ -152,6 +155,7 @@ mod tests {
             .execute(Command::EnqueueCopy {
                 src: Location::local(src_dir.join("a.txt").to_string_lossy()),
                 dst_dir: Location::local(dst_dir.to_string_lossy()),
+                dst_name: None,
             })
             .unwrap();
         std::thread::sleep(Duration::from_millis(200));
@@ -159,5 +163,112 @@ mod tests {
         session.execute(Command::ResumeQueue).unwrap();
         wait_finished(&rx, 1);
         assert!(dst_dir.join("a.txt").exists());
+    }
+
+    #[test]
+    fn queued_tasks_reorder_with_move_task() {
+        let src_dir = temp_dir("reorder-src");
+        let dst_dir = temp_dir("reorder-dst");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(src_dir.join(name), b"data").unwrap();
+        }
+        let (session, rx) = Session::new();
+        session.execute(Command::PauseQueue).unwrap();
+        let mut ids = Vec::new();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            ids.extend(
+                session
+                    .execute(Command::EnqueueCopy {
+                        src: Location::local(src_dir.join(name).to_string_lossy()),
+                        dst_dir: Location::local(dst_dir.to_string_lossy()),
+                        dst_name: None,
+                    })
+                    .unwrap(),
+            );
+        }
+        // c up twice -> c, a, b. Moving the head up is a no-op.
+        session
+            .execute(Command::MoveTask {
+                id: ids[2],
+                up: true,
+            })
+            .unwrap();
+        session
+            .execute(Command::MoveTask {
+                id: ids[2],
+                up: true,
+            })
+            .unwrap();
+        session
+            .execute(Command::MoveTask {
+                id: ids[2],
+                up: true,
+            })
+            .unwrap();
+        let order: Vec<TaskId> = session
+            .tasks()
+            .iter()
+            .filter(|t| t.status == TaskStatus::Queued)
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(order, vec![ids[2], ids[0], ids[1]]);
+        // b down past the tail is a no-op too.
+        session
+            .execute(Command::MoveTask {
+                id: ids[1],
+                up: false,
+            })
+            .unwrap();
+        session.execute(Command::ResumeQueue).unwrap();
+        wait_finished(&rx, 3);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            assert!(dst_dir.join(name).exists());
+        }
+    }
+
+    #[test]
+    fn dst_name_renames_destination() {
+        let src_dir = temp_dir("rename-src");
+        let dst_dir = temp_dir("rename-dst");
+        std::fs::write(src_dir.join("a.txt"), b"data").unwrap();
+        let (session, rx) = Session::new();
+        session
+            .execute(Command::EnqueueCopy {
+                src: Location::local(src_dir.join("a.txt").to_string_lossy()),
+                dst_dir: Location::local(dst_dir.to_string_lossy()),
+                dst_name: Some("a (1).txt".into()),
+            })
+            .unwrap();
+        wait_finished(&rx, 1);
+        assert!(dst_dir.join("a (1).txt").exists());
+        assert!(!dst_dir.join("a.txt").exists());
+    }
+
+    #[test]
+    fn speed_limit_throttles_transfer() {
+        let src_dir = temp_dir("limit-src");
+        let dst_dir = temp_dir("limit-dst");
+        std::fs::write(src_dir.join("a.bin"), vec![7u8; 200_000]).unwrap();
+        let (session, rx) = Session::new();
+        // 256 KB/s for 200_000 bytes must take at least ~0.6s of
+        // throttling (unthrottled local copy finishes in ms).
+        session
+            .execute(Command::SetSpeedLimit { kbps: Some(256) })
+            .unwrap();
+        let started = std::time::Instant::now();
+        session
+            .execute(Command::EnqueueCopy {
+                src: Location::local(src_dir.join("a.bin").to_string_lossy()),
+                dst_dir: Location::local(dst_dir.to_string_lossy()),
+                dst_name: None,
+            })
+            .unwrap();
+        wait_finished(&rx, 1);
+        assert!(
+            started.elapsed() >= Duration::from_millis(600),
+            "throttled copy finished too fast: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(std::fs::read(dst_dir.join("a.bin")).unwrap().len(), 200_000);
     }
 }

@@ -140,10 +140,16 @@ pub enum Command {
     EnqueueCopy {
         src: Location,
         dst_dir: Location,
+        /// Destination name override (overwrite dialog "rename");
+        /// `None` keeps the source name.
+        #[serde(default)]
+        dst_name: Option<String>,
     },
     EnqueueMove {
         src: Location,
         dst_dir: Location,
+        #[serde(default)]
+        dst_name: Option<String>,
     },
     /// Create a directory immediately (F7), not queued.
     Mkdir {
@@ -155,6 +161,17 @@ pub enum Command {
     },
     CancelTask {
         id: TaskId,
+    },
+    /// Move a still-queued task one step up/down in the pending order
+    /// (Background Transfer Manager +/- buttons). Running/finished
+    /// tasks do not move.
+    MoveTask {
+        id: TaskId,
+        up: bool,
+    },
+    /// Cap transfer throughput; `None` (or 0) means unlimited.
+    SetSpeedLimit {
+        kbps: Option<u64>,
     },
     PauseQueue,
     ResumeQueue,

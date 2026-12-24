@@ -56,7 +56,11 @@ fn run(
             let src = parse_location(args.get(1).ok_or("usage: cp <src> <dst-dir>")?);
             let dst_dir = parse_location(args.get(2).ok_or("usage: cp <src> <dst-dir>")?);
             let ids = session
-                .execute(Command::EnqueueCopy { src, dst_dir })
+                .execute(Command::EnqueueCopy {
+                    src,
+                    dst_dir,
+                    dst_name: None,
+                })
                 .map_err(|e| e.0)?;
             let mut remaining = ids.len();
             while remaining > 0 {

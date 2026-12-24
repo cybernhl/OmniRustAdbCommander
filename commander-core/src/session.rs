@@ -55,8 +55,16 @@ impl Session {
 
     pub fn execute(&self, command: Command) -> CoreResult<Vec<TaskId>> {
         match command {
-            Command::EnqueueCopy { src, dst_dir } => self.enqueue_transfer(&src, &dst_dir, false),
-            Command::EnqueueMove { src, dst_dir } => self.enqueue_transfer(&src, &dst_dir, true),
+            Command::EnqueueCopy {
+                src,
+                dst_dir,
+                dst_name,
+            } => self.enqueue_transfer(&src, &dst_dir, dst_name.as_deref(), false),
+            Command::EnqueueMove {
+                src,
+                dst_dir,
+                dst_name,
+            } => self.enqueue_transfer(&src, &dst_dir, dst_name.as_deref(), true),
             Command::Mkdir { location } => {
                 self.mkdir(&location)?;
                 Ok(vec![])
@@ -66,6 +74,14 @@ impl Session {
                 .enqueue(TaskKind::Delete { target: location })]),
             Command::CancelTask { id } => {
                 self.queue.cancel(id);
+                Ok(vec![])
+            }
+            Command::MoveTask { id, up } => {
+                self.queue.move_task(id, up);
+                Ok(vec![])
+            }
+            Command::SetSpeedLimit { kbps } => {
+                self.queue.set_speed_limit(kbps);
                 Ok(vec![])
             }
             Command::PauseQueue => {
@@ -129,13 +145,14 @@ impl Session {
         &self,
         src: &Location,
         dst_dir: &Location,
+        dst_name: Option<&str>,
         moving: bool,
     ) -> CoreResult<Vec<TaskId>> {
         let backend = backend_for(&src.endpoint);
         let entry = backend.stat(&src.path)?;
         let mut ids = Vec::new();
         if !entry.is_dir {
-            let dst = dst_dir.join(&entry.name);
+            let dst = dst_dir.join(dst_name.unwrap_or(&entry.name));
             ids.push(self.queue.enqueue(if moving {
                 TaskKind::Move {
                     src: src.clone(),
@@ -151,7 +168,7 @@ impl Session {
         }
         // Directory: mkdir task first, then children depth-first so the
         // sequential queue creates parents before copying into them.
-        let dst_root = dst_dir.join(&entry.name);
+        let dst_root = dst_dir.join(dst_name.unwrap_or(&entry.name));
         ids.push(self.queue.enqueue(TaskKind::Mkdir {
             dst: dst_root.clone(),
         }));

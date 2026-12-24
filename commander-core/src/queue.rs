@@ -8,8 +8,9 @@ use crate::model::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 struct QueuedTask {
     snapshot: TaskSnapshot,
@@ -18,6 +19,9 @@ struct QueuedTask {
 
 struct Inner {
     pending: VecDeque<QueuedTask>,
+    /// Snapshot of the task the worker is running right now, so
+    /// `snapshot()` (and a UI refresh) never loses it mid-transfer.
+    running: Option<TaskSnapshot>,
     history: Vec<TaskSnapshot>,
     paused: bool,
     shutdown: bool,
@@ -27,6 +31,9 @@ pub struct TransferQueue {
     inner: Arc<(Mutex<Inner>, Condvar)>,
     cancels: Arc<Mutex<HashMap<TaskId, Arc<AtomicBool>>>>,
     events: mpsc::Sender<Event>,
+    /// Throughput cap in bytes/sec; 0 = unlimited. Shared with the
+    /// worker so the UI can change it mid-transfer.
+    speed_limit: Arc<AtomicU64>,
     next_id: Arc<Mutex<TaskId>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -36,21 +43,25 @@ impl TransferQueue {
         let inner = Arc::new((
             Mutex::new(Inner {
                 pending: VecDeque::new(),
+                running: None,
                 history: Vec::new(),
                 paused: false,
                 shutdown: false,
             }),
             Condvar::new(),
         ));
+        let speed_limit = Arc::new(AtomicU64::new(0));
         let worker = {
             let inner = Arc::clone(&inner);
             let events = events.clone();
-            std::thread::spawn(move || worker_loop(inner, events))
+            let speed_limit = Arc::clone(&speed_limit);
+            std::thread::spawn(move || worker_loop(inner, events, speed_limit))
         };
         Self {
             inner,
             cancels: Arc::new(Mutex::new(HashMap::new())),
             events,
+            speed_limit,
             next_id: Arc::new(Mutex::new(1)),
             worker: Some(worker),
         }
@@ -113,6 +124,31 @@ impl TransferQueue {
         let _ = self.events.send(Event::QueueResumed);
     }
 
+    /// Swap a queued task with its neighbour (BTM +/-). No-op for
+    /// running/finished tasks and at either end of the pending list.
+    pub fn move_task(&self, id: TaskId, up: bool) {
+        let (lock, _) = &*self.inner;
+        let mut inner = lock.lock().unwrap();
+        let Some(pos) = inner.pending.iter().position(|t| t.snapshot.id == id) else {
+            return;
+        };
+        let other = if up {
+            pos.checked_sub(1)
+        } else if pos + 1 < inner.pending.len() {
+            Some(pos + 1)
+        } else {
+            None
+        };
+        if let Some(other) = other {
+            inner.pending.swap(pos, other);
+        }
+    }
+
+    pub fn set_speed_limit(&self, kbps: Option<u64>) {
+        self.speed_limit
+            .store(kbps.unwrap_or(0).saturating_mul(1024), Ordering::SeqCst);
+    }
+
     pub fn snapshot(&self) -> Vec<TaskSnapshot> {
         let (lock, _) = &*self.inner;
         let inner = lock.lock().unwrap();
@@ -120,6 +156,7 @@ impl TransferQueue {
             .history
             .iter()
             .cloned()
+            .chain(inner.running.iter().cloned())
             .chain(inner.pending.iter().map(|t| t.snapshot.clone()))
             .collect()
     }
@@ -138,7 +175,11 @@ impl Drop for TransferQueue {
     }
 }
 
-fn worker_loop(inner: Arc<(Mutex<Inner>, Condvar)>, events: mpsc::Sender<Event>) {
+fn worker_loop(
+    inner: Arc<(Mutex<Inner>, Condvar)>,
+    events: mpsc::Sender<Event>,
+    speed_limit: Arc<AtomicU64>,
+) {
     loop {
         let task = {
             let (lock, cvar) = &*inner;
@@ -155,7 +196,7 @@ fn worker_loop(inner: Arc<(Mutex<Inner>, Condvar)>, events: mpsc::Sender<Event>)
                 guard = cvar.wait(guard).unwrap();
             }
         };
-        run_task(task, &inner, &events);
+        run_task(task, &inner, &events, &speed_limit);
     }
 }
 
@@ -163,19 +204,59 @@ fn run_task(
     mut task: QueuedTask,
     inner: &Arc<(Mutex<Inner>, Condvar)>,
     events: &mpsc::Sender<Event>,
+    speed_limit: &Arc<AtomicU64>,
 ) {
     let id = task.snapshot.id;
     task.snapshot.status = TaskStatus::Running;
+    {
+        let (lock, _) = &**inner;
+        lock.lock().unwrap().running = Some(task.snapshot.clone());
+    }
     let _ = events.send(Event::TaskStarted { id });
 
     let cancel = Arc::clone(&task.cancel);
     let events_progress = events.clone();
+    let inner_progress = Arc::clone(inner);
+    let speed_limit = Arc::clone(speed_limit);
+    // Throttle state: earliest instant the next chunk may proceed,
+    // advanced by (chunk bytes / limit) after every progress report.
+    let mut throttle_until: Option<Instant> = None;
+    let mut last_transferred: u64 = 0;
     let mut progress = |transferred: u64, total: Option<u64>| -> bool {
+        {
+            let (lock, _) = &*inner_progress;
+            if let Some(running) = &mut lock.lock().unwrap().running {
+                if running.id == id {
+                    running.transferred = transferred;
+                    running.total = total.or(running.total);
+                }
+            }
+        }
         let _ = events_progress.send(Event::TaskProgress {
             id,
             transferred,
             total,
         });
+        let limit = speed_limit.load(Ordering::SeqCst);
+        if limit > 0 {
+            let delta = transferred.saturating_sub(last_transferred);
+            let delay = Duration::from_secs_f64(delta as f64 / limit as f64);
+            let start = throttle_until
+                .map(|until| until.max(Instant::now()))
+                .unwrap_or_else(Instant::now);
+            let until = start + delay;
+            throttle_until = Some(until);
+            // Sleep in slices so cancel/pause stay responsive.
+            while Instant::now() < until {
+                if cancel.load(Ordering::SeqCst) {
+                    return false;
+                }
+                std::thread::sleep((until - Instant::now()).min(Duration::from_millis(50)));
+            }
+        } else {
+            throttle_until = None;
+        }
+        last_transferred = transferred;
         !cancel.load(Ordering::SeqCst)
     };
 
@@ -212,7 +293,9 @@ fn run_task(
         }
     }
     let (lock, _) = &**inner;
-    lock.lock().unwrap().history.push(task.snapshot);
+    let mut guard = lock.lock().unwrap();
+    guard.running = None;
+    guard.history.push(task.snapshot);
 }
 
 fn execute(
