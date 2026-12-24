@@ -47,10 +47,10 @@ fun kotlinListLocalDir(path: String): List<FileEntryUi> {
  * commander-core，java.io.File 直接做（檔案 copyTo 覆蓋、資料夾遞迴
  * 合併複製、移動成功後刪來源）。失敗丟例外，訊息給狀態列顯示。
  */
-fun kotlinCopyLocal(src: File, dstDir: File, move: Boolean) {
+fun kotlinCopyLocal(src: File, dstDir: File, move: Boolean, dstName: String? = null) {
     if (!src.exists()) throw IllegalStateException("來源不存在：${src.path}")
     if (!dstDir.isDirectory) throw IllegalStateException("目的不是資料夾：${dstDir.path}")
-    val dst = File(dstDir, src.name)
+    val dst = File(dstDir, dstName ?: src.name)
     val srcCanon = src.canonicalFile
     val dstCanon = dst.canonicalFile
     if (srcCanon == dstCanon) throw IllegalStateException("來源與目的相同：${src.path}")
@@ -127,4 +127,57 @@ fun attrText(location: Location, entry: FileEntryUi): String {
         if (entry.isHidden) append('h')
     }
     return attrs.ifEmpty { "---" }
+}
+
+/** TC BTM 速度欄：KB/秒為主，大流量自動升 MB/秒。 */
+fun formatSpeed(bytesPerSec: Double): String = when {
+    bytesPerSec <= 0 -> "— KB/秒"
+    bytesPerSec < 1024 * 1024 -> "${grouped((bytesPerSec / 1024).toLong())} KB/秒"
+    else -> "%.1f MB/秒".format(bytesPerSec / 1024 / 1024)
+}
+
+/** TC BTM 剩餘時間：mm:ss，超過一小時 h:mm:ss。 */
+fun formatEta(seconds: Long): String {
+    if (seconds < 0) return "--:--"
+    val h = seconds / 3600
+    val m = (seconds % 3600) / 60
+    val sec = seconds % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, sec)
+    else "%02d:%02d".format(m, sec)
+}
+
+/**
+ * TC 檔案類型過濾遮罩（*.txt;*.jpg、*.*）：分號分隔、大小寫不敏感。
+ * 資料夾一律通過（遮罩只篩檔案，與 TC 對頂層項目的行為一致；
+ * 資料夾內部檔案目前不逐一篩選）。
+ */
+fun matchesMask(name: String, isDir: Boolean, mask: String): Boolean {
+    if (isDir) return true
+    val patterns = mask.split(';').map { it.trim() }.filter { it.isNotEmpty() }
+    if (patterns.isEmpty()) return true
+    return patterns.any { pattern ->
+        val regex = pattern
+            .replace(".", "\\.")
+            .replace("*", ".*")
+            .replace("?", ".")
+        Regex("^$regex$", RegexOption.IGNORE_CASE).matches(name)
+    }
+}
+
+/**
+ * 覆蓋對話框「附加」：本機檔案內容附加到目的檔案尾端（不覆蓋）。
+ * 只支援本機對本機；移動時附加完刪來源。
+ */
+fun kotlinAppendLocal(src: File, dst: File, move: Boolean) {
+    if (!src.isFile) throw IllegalStateException("附加只支援檔案：${src.path}")
+    if (!dst.isFile) throw IllegalStateException("目的不是檔案：${dst.path}")
+    if (src.canonicalFile == dst.canonicalFile) {
+        throw IllegalStateException("來源與目的相同：${src.path}")
+    }
+    src.inputStream().use { input ->
+        java.io.FileOutputStream(dst, true).use { output -> input.copyTo(output) }
+    }
+    if (move && !src.delete()) {
+        throw IllegalStateException("已附加到 ${dst.path}，但刪除來源失敗：${src.path}")
+    }
 }

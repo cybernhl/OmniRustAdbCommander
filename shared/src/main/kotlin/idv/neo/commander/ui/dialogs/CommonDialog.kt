@@ -31,20 +31,24 @@ fun DialogScrim(onCancel: () -> Unit, content: @Composable () -> Unit) {
 }
 
 @Composable
-fun DialogButton(label: String, hot: Boolean, onClick: () -> Unit) {
+fun DialogButton(label: String, hot: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
     val colors = LocalCommanderColors.current
     Box(
         modifier = Modifier
             .background(if (hot) colors.accent else colors.button, RoundedCornerShape(4.dp))
             .border(1.dp, colors.line, RoundedCornerShape(4.dp))
-            .clickable { onClick() }
+            .clickable(enabled = enabled) { onClick() }
             .padding(horizontal = 16.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         BasicText(
             label,
             style = TextStyle(
-                color = if (hot) colors.onAccent else colors.ink,
+                color = when {
+                    !enabled -> colors.muted
+                    hot -> colors.onAccent
+                    else -> colors.ink
+                },
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
             ),

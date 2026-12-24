@@ -50,15 +50,40 @@ import idv.neo.commander.theme.CommanderColors
 import idv.neo.commander.theme.LocalCommanderColors
 import idv.neo.commander.ui.dialogs.DeleteDialog
 import idv.neo.commander.ui.dialogs.MkdirDialog
+import idv.neo.commander.ui.dialogs.OverwriteDecision
+import idv.neo.commander.ui.dialogs.OverwriteDialog
+import idv.neo.commander.ui.dialogs.OverwritePolicy
 import idv.neo.commander.ui.dialogs.RenameDialog
+import idv.neo.commander.ui.dialogs.TransferDialog
+import idv.neo.commander.utils.kotlinAppendLocal
 import idv.neo.commander.utils.kotlinCopyLocal
 import idv.neo.commander.utils.kotlinListLocalDir
 import idv.neo.commander.utils.kotlinLocalRoots
+import idv.neo.commander.utils.matchesMask
 import java.io.File
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** 已通過覆蓋檢查、等待加入佇列的一個項目。 */
+private data class ApprovedTransfer(
+    val entry: FileEntryUi,
+    val dstName: String?,
+    val append: Boolean,
+)
+
+/** 覆蓋確認等待中：UI 顯示對話框，使用者決定後 complete deferred。 */
+private class OverwritePrompt(
+    val entry: FileEntryUi,
+    val dstEntry: FileEntryUi,
+    val srcLabel: String,
+    val dstLabel: String,
+    val remainingConflicts: Int,
+    val canAppend: Boolean,
+    val deferred: CompletableDeferred<OverwriteDecision>,
+)
 
 @Composable
 fun CommanderApp(
@@ -110,7 +135,8 @@ fun CommanderApp(
     var queueCollapsed by remember { mutableStateOf(false) }
     var clearedTaskIds by remember { mutableStateOf(emptySet<Long>()) }
     var lastSeenTaskId by remember { mutableStateOf(0L) }
-    val visibleTasks = tasks.filterNot { it.id in clearedTaskIds }.sortedBy { it.id }
+    // 順序照 core snapshot（history→running→pending），+/- 排序才看得出來。
+    val visibleTasks = tasks.filterNot { it.id in clearedTaskIds }
     LaunchedEffect(tasks) {
         val maxId = tasks.maxOfOrNull { it.id } ?: 0L
         if (maxId > lastSeenTaskId) {
@@ -139,6 +165,17 @@ fun CommanderApp(
     var showDelete by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<String?>(null) }
     var renameText by remember { mutableStateOf("") }
+    // F5/F6 傳輸對話框與覆蓋確認、佇列速度限制。
+    var speedLimitKbps by remember { mutableStateOf<Long?>(null) }
+    var transferFrom by remember { mutableStateOf<Int?>(null) }
+    var transferEntries by remember { mutableStateOf<List<FileEntryUi>>(emptyList()) }
+    var transferMove by remember { mutableStateOf(false) }
+    var transferDstEndpoint by remember { mutableStateOf<Endpoint>(Endpoint.Local) }
+    var transferDstText by remember { mutableStateOf("") }
+    var transferMask by remember { mutableStateOf("*.*") }
+    var transferPolicy by remember { mutableStateOf(OverwritePolicy.Ask) }
+    var overwritePrompt by remember { mutableStateOf<OverwritePrompt?>(null) }
+    var overwriteRenameText by remember { mutableStateOf("") }
 
     // 拖放狀態：來源窗格、拖的項目名、游標 window 座標、是否懸停目標窗格。
     val geometry = remember { Geometry() }
@@ -243,61 +280,261 @@ fun CommanderApp(
         status = "已選 ${target.selected.size} 個項目"
     }
 
+    /**
+     * 直接傳輸（拖放、右鍵複製/移動/添加到佇列）：目的固定另一窗格，
+     * 但一樣先做覆蓋檢查（TC 行為），衝突逐一跳對話框。
+     */
     fun enqueueTransfer(fromIndex: Int, names: List<String>, move: Boolean, viaQueue: Boolean = false) {
         if (names.isEmpty()) {
             status = "先選檔案或資料夾再按 ${if (move) "F6" else "F5"}"
             return
         }
+        val entries = pane(fromIndex).files.filter { it.name in names }
+        startTransfer(
+            fromIndex, entries, move,
+            pane(1 - fromIndex).location, viaQueue, OverwritePolicy.Ask,
+        )
+    }
+
+    /** F5/F6：先開 TC 傳輸對話框（目的可編輯、遮罩、選項），確定才傳。 */
+    fun requestTransferDialog(fromIndex: Int, move: Boolean) {
+        val entries = pane(fromIndex).selectedEntries()
+        if (entries.isEmpty()) {
+            status = "先選檔案或資料夾再按 ${if (move) "F6" else "F5"}"
+            return
+        }
+        val dst = pane(1 - fromIndex).location
+        transferFrom = fromIndex
+        transferEntries = entries
+        transferMove = move
+        transferDstEndpoint = dst.endpoint
+        transferDstText = dst.path
+        transferMask = "*.*"
+        transferPolicy = OverwritePolicy.Ask
+    }
+
+    fun confirmTransferDialog(viaQueue: Boolean) {
+        val fromIndex = transferFrom ?: return
+        val dstPath = transferDstText.trim()
+        if (dstPath.isEmpty()) {
+            status = "目的路徑不能空白"
+            return
+        }
+        val filtered = transferEntries.filter {
+            matchesMask(it.name, it.isDir, transferMask)
+        }
+        if (filtered.isEmpty()) {
+            status = "檔案類型遮罩「$transferMask」沒有符合的檔案，改一下再確定"
+            return
+        }
+        transferFrom = null
+        startTransfer(
+            fromIndex, filtered, transferMove,
+            Location(transferDstEndpoint, dstPath), viaQueue, transferPolicy,
+        )
+    }
+
+    /**
+     * 覆蓋檢查 + 逐一詢問，通過的才一次加入佇列；取消 = 全部不加入。
+     * 只檢查頂層同名（資料夾對資料夾合併不詢問，內部同名檔案目前
+     * 直接覆蓋，不逐一詢問）。
+     */
+    fun startTransfer(
+        fromIndex: Int,
+        entries: List<FileEntryUi>,
+        move: Boolean,
+        dst: Location,
+        viaQueue: Boolean,
+        initialPolicy: OverwritePolicy,
+    ) {
         val srcLocation = pane(fromIndex).location
-        val dstLocation = pane(1 - fromIndex).location
+        if (srcLocation.endpoint == dst.endpoint &&
+            srcLocation.path.trimEnd('/', '\\') == dst.path.trimEnd('/', '\\')
+        ) {
+            status = "來源與目的相同（${dst.display()}），不傳輸"
+            return
+        }
+        scope.launch {
+            val c = client
+            val dstEntries: List<FileEntryUi>? = when {
+                c != null -> c.listDir(dst).getOrNull()
+                dst.endpoint is Endpoint.Local -> withContext(Dispatchers.IO) {
+                    runCatching { kotlinListLocalDir(dst.path) }.getOrNull()
+                }
+                else -> null
+            }
+            var policy = initialPolicy
+            val approved = mutableListOf<ApprovedTransfer>()
+            var skipped = 0
+            var cancelled = false
+            val conflictsTotal = entries.count { entry ->
+                dstEntries?.any {
+                    it.name == entry.name && !(entry.isDir && it.isDir)
+                } == true
+            }
+            var conflictsSeen = 0
+            for (entry in entries) {
+                val dstEntry = dstEntries?.firstOrNull { it.name == entry.name }
+                val isConflict = dstEntry != null && !(entry.isDir && dstEntry.isDir)
+                if (!isConflict) {
+                    approved += ApprovedTransfer(entry, null, append = false)
+                    continue
+                }
+                conflictsSeen++
+                when (policy) {
+                    OverwritePolicy.ReplaceAll ->
+                        approved += ApprovedTransfer(entry, null, append = false)
+                    OverwritePolicy.SkipAll -> skipped++
+                    OverwritePolicy.Ask -> {
+                        val deferred = CompletableDeferred<OverwriteDecision>()
+                        overwriteRenameText = entry.name
+                        overwritePrompt = OverwritePrompt(
+                            entry = entry,
+                            dstEntry = dstEntry,
+                            srcLabel = srcLocation.join(entry.name).display(),
+                            dstLabel = dst.join(entry.name).display(),
+                            remainingConflicts = conflictsTotal - conflictsSeen,
+                            canAppend = srcLocation.endpoint is Endpoint.Local &&
+                                dst.endpoint is Endpoint.Local &&
+                                !entry.isDir && !dstEntry.isDir,
+                            deferred = deferred,
+                        )
+                        val decision = deferred.await()
+                        overwritePrompt = null
+                        when (decision) {
+                            OverwriteDecision.Replace ->
+                                approved += ApprovedTransfer(entry, null, append = false)
+                            OverwriteDecision.ReplaceAll -> {
+                                policy = OverwritePolicy.ReplaceAll
+                                approved += ApprovedTransfer(entry, null, append = false)
+                            }
+                            OverwriteDecision.Skip -> skipped++
+                            OverwriteDecision.SkipAll -> {
+                                policy = OverwritePolicy.SkipAll
+                                skipped++
+                            }
+                            OverwriteDecision.Cancel -> {
+                                cancelled = true
+                                break
+                            }
+                            OverwriteDecision.Rename -> {
+                                val newName = overwriteRenameText.trim()
+                                if (newName.isEmpty() || newName.contains('/') ||
+                                    newName.contains('\\')
+                                ) {
+                                    status = "重新命名不合法：$newName，已取消本次傳輸"
+                                    cancelled = true
+                                    break
+                                }
+                                approved += ApprovedTransfer(entry, newName, append = false)
+                            }
+                            OverwriteDecision.Append ->
+                                approved += ApprovedTransfer(entry, null, append = true)
+                        }
+                    }
+                }
+            }
+            if (cancelled) {
+                if (!status.contains("重新命名不合法")) {
+                    status = "已取消${if (move) "移動" else "複製"}，未加入任何任務"
+                }
+                return@launch
+            }
+            enqueueApproved(
+                srcLocation, dst, approved, move, viaQueue, skipped,
+                overwriteCheckSkipped = dstEntries == null,
+            )
+        }
+    }
+
+    /** 覆蓋檢查通過後真正加入佇列（附加走本機直接執行，不進佇列）。 */
+    suspend fun enqueueApproved(
+        srcLocation: Location,
+        dstLocation: Location,
+        approved: List<ApprovedTransfer>,
+        move: Boolean,
+        viaQueue: Boolean,
+        skipped: Int,
+        overwriteCheckSkipped: Boolean,
+    ) {
+        val verb = if (move) "移動" else "複製"
+        if (approved.isEmpty()) {
+            status = "沒有要${verb}的項目（跳過 $skipped 個）"
+            return
+        }
+        val appendItems = approved.filter { it.append }
+        val normalItems = approved.filterNot { it.append }
+        var failure: String? = null
+        if (appendItems.isNotEmpty()) {
+            failure = withContext(Dispatchers.IO) {
+                var error: String? = null
+                for (item in appendItems) {
+                    runCatching {
+                        kotlinAppendLocal(
+                            File(srcLocation.path, item.entry.name),
+                            File(dstLocation.path, item.entry.name),
+                            move,
+                        )
+                    }.onFailure { error = "${item.entry.name}：${it.message}" }
+                }
+                error
+            }
+        }
         val c = client
         if (c == null) {
-            // 本機對本機不依賴 native：Kotlin 直接複製/移動（拖放與
-            // F5/F6 共用這條）。牽涉 ADB 才需要 native core。
-            if (srcLocation.endpoint !is Endpoint.Local ||
-                dstLocation.endpoint !is Endpoint.Local
+            // 本機對本機不依賴 native：Kotlin 直接複製/移動。
+            // 牽涉 ADB 才需要 native core。
+            if (normalItems.isNotEmpty() &&
+                (srcLocation.endpoint !is Endpoint.Local ||
+                    dstLocation.endpoint !is Endpoint.Local)
             ) {
                 status = "ADB 傳輸需要 native core，但載入失敗：${nativeError?.message}"
                 return
             }
-            status = "${if (move) "移動" else "複製"}中：${names.size} 個項目 → ${dstLocation.display()}"
-            scope.launch {
-                val failure = withContext(Dispatchers.IO) {
+            if (normalItems.isNotEmpty()) {
+                val copyFailure = withContext(Dispatchers.IO) {
                     var error: String? = null
-                    for (name in names) {
+                    for (item in normalItems) {
                         runCatching {
                             kotlinCopyLocal(
-                                File(srcLocation.path, name),
+                                File(srcLocation.path, item.entry.name),
                                 File(dstLocation.path),
                                 move,
+                                item.dstName,
                             )
-                        }.onFailure { error = "${name}：${it.message}" }
+                        }.onFailure { error = "${item.entry.name}：${it.message}" }
                     }
                     error
                 }
-                status = failure?.let { "${if (move) "移動" else "複製"}失敗：$it" }
-                    ?: "已${if (move) "移動" else "複製"}：${names.size} 個項目 → ${dstLocation.display()}"
-                reload(0); reload(1)
+                if (failure == null) failure = copyFailure
             }
+            status = failure?.let { "${verb}失敗：$it" }
+                ?: "已${verb}：${approved.size} 個項目 → ${dstLocation.display()}" +
+                (if (skipped > 0) "（跳過 $skipped 個）" else "")
+            reload(0); reload(1)
             return
         }
-        scope.launch {
-            var taskCount = 0
-            var failure: String? = null
-            for (name in names) {
-                val result = if (move) {
-                    c.enqueueMove(srcLocation.join(name), dstLocation)
-                } else {
-                    c.enqueueCopy(srcLocation.join(name), dstLocation)
-                }
-                result
-                    .onSuccess { taskCount += it.size }
-                    .onFailure { failure = it.message }
+        var taskCount = 0
+        for (item in normalItems) {
+            val result = if (move) {
+                c.enqueueMove(srcLocation.join(item.entry.name), dstLocation, item.dstName)
+            } else {
+                c.enqueueCopy(srcLocation.join(item.entry.name), dstLocation, item.dstName)
             }
-            status = failure?.let { "加入佇列失敗：$it" }
-                ?: (if (viaQueue) "已添加到傳輸佇列（排在現有任務之後依序傳）：" else "已加入佇列：") +
-                "${names.size} 個項目${if (move) "（移動）" else ""} → " +
-                "${dstLocation.display()}（$taskCount 個任務）"
+            result
+                .onSuccess { taskCount += it.size }
+                .onFailure { if (failure == null) failure = it.message }
+        }
+        if (viaQueue) queueHidden = false
+        status = failure?.let { "加入佇列失敗：$it" }
+            ?: (if (viaQueue) "已添加到傳輸佇列（排在現有任務之後依序傳）：" else "已加入佇列：") +
+            "${normalItems.size} 個項目${if (move) "（移動）" else ""} → " +
+            "${dstLocation.display()}（$taskCount 個任務）" +
+            (if (appendItems.isNotEmpty()) "，附加 ${appendItems.size} 個（本機直接執行）" else "") +
+            (if (skipped > 0) "，跳過 $skipped 個" else "") +
+            (if (overwriteCheckSkipped) "；目的清單讀不到，覆蓋檢查略過" else "")
+        if (appendItems.isNotEmpty()) {
+            reload(0); reload(1)
         }
     }
 
@@ -443,13 +680,16 @@ fun CommanderApp(
 
     // 每次重組都把最新 lambda 註冊給 Window 層，避免捕捉到舊狀態。
     SideEffect {
-        actions.copy = { enqueueTransfer(activePane, pane(activePane).selectedEntries().map { it.name }, move = false) }
-        actions.move = { enqueueTransfer(activePane, pane(activePane).selectedEntries().map { it.name }, move = true) }
+        actions.copy = { requestTransferDialog(activePane, move = false) }
+        actions.move = { requestTransferDialog(activePane, move = true) }
         actions.mkdir = { mkdirName = ""; showMkdir = true }
         actions.delete = { requestDelete() }
         actions.reload = { reloadPane(activePane) }
         actions.selectAll = { selectAll() }
-        actions.dialogOpen = { showMkdir || showDelete || renameTarget != null || commandFocused }
+        actions.dialogOpen = {
+            showMkdir || showDelete || renameTarget != null || commandFocused ||
+                transferFrom != null || overwritePrompt != null
+        }
     }
 
     LaunchedEffect(client) {
@@ -663,6 +903,7 @@ fun CommanderApp(
                 tasks = visibleTasks,
                 paused = queuePaused,
                 collapsed = queueCollapsed,
+                speedLimitKbps = speedLimitKbps,
                 onToggleCollapsed = { queueCollapsed = !queueCollapsed },
                 onHide = { queueHidden = true },
                 onPauseResume = {
@@ -681,6 +922,32 @@ fun CommanderApp(
                     val c = client ?: return@QueueFloatingWindow
                     scope.launch {
                         c.cancel(id).onFailure { status = "取消任務 $id 失敗：${it.message}" }
+                    }
+                },
+                onMoveTask = { id, up ->
+                    val c = client ?: run {
+                        status = "native core 未載入，無法調整佇列順序：${nativeError?.message}"
+                        return@QueueFloatingWindow
+                    }
+                    scope.launch {
+                        c.moveTask(id, up)
+                            .onSuccess { c.refreshTasks() }
+                            .onFailure { status = "調整佇列順序失敗：${it.message}" }
+                    }
+                },
+                onSetSpeedLimit = { kbps ->
+                    val c = client ?: run {
+                        status = "native core 未載入，本機 fallback 傳輸不支援速度限制"
+                        return@QueueFloatingWindow
+                    }
+                    scope.launch {
+                        c.setSpeedLimit(kbps)
+                            .onSuccess {
+                                speedLimitKbps = kbps
+                                status = if (kbps == null) "速度限制已解除"
+                                else "速度限制：$kbps KB/秒"
+                            }
+                            .onFailure { status = "設定速度限制失敗：${it.message}" }
                     }
                 },
                 onClearFinished = {
@@ -721,6 +988,54 @@ fun CommanderApp(
                 names = pane(activePane).selectedEntries().map { it.name },
                 onConfirm = { confirmDelete() },
                 onCancel = { showDelete = false },
+            )
+        }
+
+        if (transferFrom != null) {
+            TransferDialog(
+                move = transferMove,
+                names = transferEntries.map { it.name },
+                dstEndpointLabel = when (val e = transferDstEndpoint) {
+                    Endpoint.Local -> "本機"
+                    is Endpoint.Adb -> "ADB · ${e.serial}"
+                },
+                dstText = transferDstText,
+                onDstTextChange = { transferDstText = it },
+                mask = transferMask,
+                onMaskChange = { transferMask = it },
+                policy = transferPolicy,
+                onPolicyChange = { transferPolicy = it },
+                hotlist = buildList {
+                    add("左窗格：${left.location.display()}" to left.location)
+                    add("右窗格：${right.location.display()}" to right.location)
+                    localRoots.forEach { root -> add("本機：$root" to Location.local(root)) }
+                    add("家目錄：${Location.home().path}" to Location.home())
+                    devices.forEach { device ->
+                        add(
+                            "ADB · ${device.serial} · /sdcard" to
+                                Location.adb(device.serial, "/sdcard")
+                        )
+                    }
+                },
+                onPickHotlist = { location ->
+                    transferDstEndpoint = location.endpoint
+                    transferDstText = location.path
+                },
+                onConfirm = { viaQueue -> confirmTransferDialog(viaQueue) },
+                onCancel = { transferFrom = null },
+            )
+        }
+        overwritePrompt?.let { prompt ->
+            OverwriteDialog(
+                srcEntry = prompt.entry,
+                dstEntry = prompt.dstEntry,
+                srcLabel = prompt.srcLabel,
+                dstLabel = prompt.dstLabel,
+                remainingConflicts = prompt.remainingConflicts,
+                canAppend = prompt.canAppend,
+                renameText = overwriteRenameText,
+                onRenameTextChange = { overwriteRenameText = it },
+                onDecision = { decision -> prompt.deferred.complete(decision) },
             )
         }
 

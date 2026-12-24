@@ -7,10 +7,10 @@ sealed interface TaskKindUi {
     data class Delete(val target: Location) : TaskKindUi
 
     fun title(): String = when (this) {
-        is Copy -> "${src.path.substringAfterLast('/').substringAfterLast('\\')} → ${dst.display()}"
-        is Move -> "移動 ${src.path.substringAfterLast('/').substringAfterLast('\\')} → ${dst.display()}"
-        is Mkdir -> "建立資料夾 ${dst.display()}"
-        is Delete -> "刪除 ${target.display()}"
+        is Copy -> "copy: ${src.path.substringAfterLast('/').substringAfterLast('\\')} → ${dst.display()}"
+        is Move -> "move: ${src.path.substringAfterLast('/').substringAfterLast('\\')} → ${dst.display()}"
+        is Mkdir -> "mkdir: ${dst.display()}"
+        is Delete -> "delete: ${target.display()}"
     }
 }
 

@@ -32,10 +32,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - name: compile desktopApp
+      - name: compile app (Compose)
         run: |
           set +e
-          sh gradlew :desktopApp:compileKotlin --console=plain > /tmp/gradle.log 2>&1
+          sh gradlew :app:compileKotlin --console=plain > /tmp/gradle.log 2>&1
           code=$?
           tail -60 /tmp/gradle.log
           if [ $code -ne 0 ]; then
@@ -110,7 +110,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          sh gradlew :desktopApp:createDistributable --console=plain > gradle-dist.log 2>&1
+          sh gradlew :app:createDistributable --console=plain > gradle-dist.log 2>&1
           code=$?
           tail -60 gradle-dist.log
           if [ $code -ne 0 ]; then
@@ -127,10 +127,10 @@ jobs:
       - name: verify native library is inside the package
         shell: bash
         run: |
-          find desktopApp/build/compose/binaries -name "*commander_jni*" -print
-          test -n "$(find desktopApp/build/compose/binaries -name '*commander_jni*' -print -quit)"
+          find app/build/compose/binaries -name "*commander_jni*" -print
+          test -n "$(find app/build/compose/binaries -name '*commander_jni*' -print -quit)"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: desktopApp/build/compose/binaries/main/app/
+          path: app/build/compose/binaries/main/app/
           if-no-files-found: error
