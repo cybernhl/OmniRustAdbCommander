@@ -99,6 +99,10 @@ impl TransferQueue {
         if let Some(flag) = self.cancels.lock().unwrap().get(&id) {
             flag.store(true, Ordering::SeqCst);
         }
+        // Wake a progress callback blocked in the pause wait so the
+        // running task observes the cancel instead of hanging paused.
+        let (_, cvar) = &*self.inner;
+        cvar.notify_all();
         // Queued (not yet running) tasks are dropped immediately.
         let (lock, _) = &*self.inner;
         let mut inner = lock.lock().unwrap();
@@ -120,7 +124,9 @@ impl TransferQueue {
     pub fn resume(&self) {
         let (lock, cvar) = &*self.inner;
         lock.lock().unwrap().paused = false;
-        cvar.notify_one();
+        // notify_all: both the worker (next task) and a progress
+        // callback blocked mid-transfer (pause wait) must wake.
+        cvar.notify_all();
         let _ = self.events.send(Event::QueueResumed);
     }
 
@@ -167,7 +173,7 @@ impl Drop for TransferQueue {
         {
             let (lock, cvar) = &*self.inner;
             lock.lock().unwrap().shutdown = true;
-            cvar.notify_one();
+            cvar.notify_all();
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -237,6 +243,34 @@ fn run_task(
             transferred,
             total,
         });
+        // Pause mid-transfer: block at this chunk boundary until
+        // resumed. This is the only pause mechanism every backend
+        // shares (local chunked copy and ADB sync push/pull alike):
+        // the callback simply does not return, so no further chunk is
+        // read or written and no data is lost. For ADB the socket
+        // stays open idle; the opt-in transfer I/O timeout applies per
+        // read/write call, not while blocked here, so a long pause
+        // does not trip it. Cancel/shutdown wake the wait.
+        {
+            let (lock, cvar) = &*inner_progress;
+            let mut guard = lock.lock().unwrap();
+            let was_paused = guard.paused;
+            while guard.paused && !guard.shutdown {
+                if cancel.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let (g, _) = cvar.wait_timeout(guard, Duration::from_millis(50)).unwrap();
+                guard = g;
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            if was_paused {
+                // Do not let the throttle charge the paused duration.
+                throttle_until = None;
+                last_transferred = transferred;
+            }
+        }
         let limit = speed_limit.load(Ordering::SeqCst);
         if limit > 0 {
             let delta = transferred.saturating_sub(last_transferred);

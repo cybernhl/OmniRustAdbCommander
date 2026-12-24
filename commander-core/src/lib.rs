@@ -166,6 +166,88 @@ mod tests {
     }
 
     #[test]
+    fn pause_mid_transfer_stalls_then_resume_completes() {
+        let src_dir = temp_dir("pause-mid-src");
+        let dst_dir = temp_dir("pause-mid-dst");
+        // 2 MiB at 512 KB/s takes ~4s throttled: plenty of room to
+        // pause in the middle and observe the stall.
+        std::fs::write(src_dir.join("a.bin"), vec![9u8; 2 * 1024 * 1024]).unwrap();
+        let (session, rx) = Session::new();
+        session
+            .execute(Command::SetSpeedLimit { kbps: Some(512) })
+            .unwrap();
+        session
+            .execute(Command::EnqueueCopy {
+                src: Location::local(src_dir.join("a.bin").to_string_lossy()),
+                dst_dir: Location::local(dst_dir.to_string_lossy()),
+                dst_name: None,
+            })
+            .unwrap();
+        // Wait until bytes are actually flowing, then pause.
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if matches!(event, Event::TaskProgress { transferred, .. } if transferred > 0) {
+                break;
+            }
+        }
+        session.execute(Command::PauseQueue).unwrap();
+        // Let the in-flight chunk land, then transferred must not move.
+        std::thread::sleep(Duration::from_millis(300));
+        let stalled_at = session.tasks()[0].transferred;
+        assert!(stalled_at > 0 && stalled_at < 2 * 1024 * 1024);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            session.tasks()[0].transferred,
+            stalled_at,
+            "transferred advanced while paused"
+        );
+        assert_eq!(session.tasks()[0].status, TaskStatus::Running);
+        session.execute(Command::ResumeQueue).unwrap();
+        wait_finished(&rx, 1);
+        assert_eq!(
+            std::fs::read(dst_dir.join("a.bin")).unwrap(),
+            vec![9u8; 2 * 1024 * 1024],
+            "resumed transfer must not lose or corrupt data"
+        );
+    }
+
+    #[test]
+    fn cancel_while_paused_mid_transfer_ends_task() {
+        let src_dir = temp_dir("pause-cancel-src");
+        let dst_dir = temp_dir("pause-cancel-dst");
+        std::fs::write(src_dir.join("a.bin"), vec![9u8; 2 * 1024 * 1024]).unwrap();
+        let (session, rx) = Session::new();
+        session
+            .execute(Command::SetSpeedLimit { kbps: Some(512) })
+            .unwrap();
+        let ids = session
+            .execute(Command::EnqueueCopy {
+                src: Location::local(src_dir.join("a.bin").to_string_lossy()),
+                dst_dir: Location::local(dst_dir.to_string_lossy()),
+                dst_name: None,
+            })
+            .unwrap();
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if matches!(event, Event::TaskProgress { transferred, .. } if transferred > 0) {
+                break;
+            }
+        }
+        session.execute(Command::PauseQueue).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        session.execute(Command::CancelTask { id: ids[0] }).unwrap();
+        // The blocked pause wait must wake and end the task cancelled,
+        // without needing a resume first.
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if matches!(event, Event::TaskCancelled { .. }) {
+                break;
+            }
+        }
+        assert_eq!(session.tasks()[0].status, TaskStatus::Cancelled);
+    }
+
+    #[test]
     fn queued_tasks_reorder_with_move_task() {
         let src_dir = temp_dir("reorder-src");
         let dst_dir = temp_dir("reorder-dst");
