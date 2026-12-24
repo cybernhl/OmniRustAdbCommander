@@ -16,11 +16,44 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: fmt
-        run: cargo fmt -p commander-core -p commander-cli -p commander-jni -p tc-wfx -- --check
+        run: cargo fmt -p commander-core -p commander-cli -p commander-jni -p tc-wfx -p shared -p OmniRustAdbCommander -- --check
       - name: clippy
-        run: cargo clippy -p commander-core -p commander-cli -p commander-jni -p tc-wfx --all-targets -- -D warnings
+        run: cargo clippy -p commander-core -p commander-cli -p commander-jni -p tc-wfx -p shared -p OmniRustAdbCommander --all-targets -- -D warnings
       - name: test
-        run: cargo test -p commander-core -p commander-cli -p commander-jni -p tc-wfx
+        run: cargo test -p commander-core -p commander-cli -p commander-jni -p tc-wfx -p shared
+
+  # 全 Rust UI 版：shared (egui UI library) + app (入口)，單檔 exe，
+  # 與 Compose/Gradle 完全分離編譯。
+  rust-ui:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: OmniCommander-rust-windows
+            exe: OmniRustAdbCommander.exe
+          - os: ubuntu-latest
+            artifact: OmniCommander-rust-linux
+            exe: OmniRustAdbCommander
+          - os: macos-15
+            artifact: OmniCommander-rust-macos
+            exe: OmniRustAdbCommander
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build Rust UI (release)
+        shell: bash
+        run: |
+          cargo build -p OmniRustAdbCommander --release
+          ls -la target/release/${{ matrix.exe }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: target/release/${{ matrix.exe }}
+          if-no-files-found: error
 
   compose-desktop:
     runs-on: ubuntu-latest

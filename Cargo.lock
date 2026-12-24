@@ -6,10 +6,8 @@ version = 4
 name = "OmniRustAdbCommander"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "eframe",
  "shared",
- "tokio",
 ]
 
 [[package]]
@@ -2928,15 +2926,8 @@ dependencies = [
 name = "shared"
 version = "0.1.0"
 dependencies = [
- "adb-explorer-backend",
- "adb-explorer-common",
- "adb-explorer-core",
- "adb-explorer-queue",
- "anyhow",
- "chrono",
+ "commander-core",
  "eframe",
- "radb",
- "tokio",
 ]
 
 [[package]]
