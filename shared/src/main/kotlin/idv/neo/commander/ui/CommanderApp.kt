@@ -50,6 +50,7 @@ import idv.neo.commander.theme.CommanderColors
 import idv.neo.commander.theme.LocalCommanderColors
 import idv.neo.commander.ui.dialogs.DeleteDialog
 import idv.neo.commander.ui.dialogs.MkdirDialog
+import idv.neo.commander.ui.dialogs.NonEmptyDirDialog
 import idv.neo.commander.ui.dialogs.OverwriteDecision
 import idv.neo.commander.ui.dialogs.OverwriteDialog
 import idv.neo.commander.ui.dialogs.OverwritePolicy
@@ -72,6 +73,14 @@ private data class ApprovedTransfer(
     val entry: FileEntryUi,
     val dstName: String?,
     val append: Boolean,
+)
+
+/** 刪除非空資料夾再問一次（TC）：刪除/全部刪除/跳過/取消。 */
+enum class NonEmptyDecision { Delete, DeleteAll, Skip, Cancel }
+
+private class NonEmptyPrompt(
+    val name: String,
+    val deferred: CompletableDeferred<NonEmptyDecision>,
 )
 
 /** 覆蓋確認等待中：UI 顯示對話框，使用者決定後 complete deferred。 */
@@ -129,23 +138,37 @@ fun CommanderApp(
         client?.queuePaused?.collectAsState()
             ?: remember { mutableStateOf(false) }
     val queuePaused by queuePausedState
-    // 兩個浮動視窗（TC 形態）：傳輸進度視窗 + 佇列清單視窗，各自可拖曳
-    // 移動（拖標題列，位置記在本機狀態）、可獨立隱藏；隱藏後有新任務
-    // 進來自動再出現。清除已完成只是 UI 隱藏。
-    var progressHidden by remember { mutableStateOf(false) }
-    var queueHidden by remember { mutableStateOf(false) }
-    var progressOffset by remember { mutableStateOf(IntOffset.Zero) }
-    var queueOffset by remember { mutableStateOf(IntOffset.Zero) }
-    var clearedTaskIds by remember { mutableStateOf(emptySet<Long>()) }
+    // TC 形態：一個 BTM 視窗（進度上、佇列清單下）+ 前景傳輸對話框
+    // （F5/F6 確定）+ 按後台後的小浮動視窗。BTM 可拖曳、可拉大縮小、
+    // 可隱藏叫回；有新任務進佇列自動再出現。
+    // 完成/取消/失敗任務自動從清單移除（TC 行為）；失敗留一條可關閉
+    // 的錯誤提示在 BTM 與狀態列，不卡清單、不需清除完成。
+    var btmHidden by remember { mutableStateOf(false) }
+    var btmOffset by remember { mutableStateOf(IntOffset.Zero) }
+    var btmWidth by remember { mutableStateOf(470.dp) }
+    var btmListHeight by remember { mutableStateOf(160.dp) }
+    var foregroundBatch by remember { mutableStateOf<ForegroundBatch?>(null) }
+    var foregroundInBackground by remember { mutableStateOf(false) }
+    var miniOffset by remember { mutableStateOf(IntOffset.Zero) }
+    // 中止確認等待中：要取消的任務 id 集合（前景整批或 BTM 選定一筆）。
+    var abortTaskIds by remember { mutableStateOf<Set<Long>?>(null) }
+    var failedNotice by remember { mutableStateOf<String?>(null) }
     var lastSeenTaskId by remember { mutableStateOf(0L) }
-    // 順序照 core snapshot（history→running→pending），+/- 排序才看得出來。
-    val visibleTasks = tasks.filterNot { it.id in clearedTaskIds }
+    // 清單只留佇列中/傳輸中，順序＝放入時間（core pending 順序）。
+    val visibleTasks = tasks.filter {
+        it.status is TaskStatusUi.Queued || it.status is TaskStatusUi.Running
+    }
     LaunchedEffect(tasks) {
         val maxId = tasks.maxOfOrNull { it.id } ?: 0L
         if (maxId > lastSeenTaskId) {
             lastSeenTaskId = maxId
-            progressHidden = false
-            queueHidden = false
+            btmHidden = false
+        }
+        // 前景批次全部結束（完成/失敗/取消）→ 對話框/小視窗自動消失。
+        val batch = foregroundBatch
+        if (batch != null && batchStats(batch, tasks).allDone) {
+            foregroundBatch = null
+            foregroundInBackground = false
         }
     }
 
@@ -178,6 +201,7 @@ fun CommanderApp(
     var transferMask by remember { mutableStateOf("*.*") }
     var transferPolicy by remember { mutableStateOf(OverwritePolicy.Ask) }
     var overwritePrompt by remember { mutableStateOf<OverwritePrompt?>(null) }
+    var nonEmptyPrompt by remember { mutableStateOf<NonEmptyPrompt?>(null) }
     var overwriteRenameText by remember { mutableStateOf("") }
 
     // 拖放狀態：來源窗格、拖的項目名、游標 window 座標、是否懸停目標窗格。
@@ -210,7 +234,7 @@ fun CommanderApp(
                 .onSuccess { entries ->
                     target.files = entries
                     val names = entries.mapTo(HashSet()) { it.name }
-                    target.selected = target.selected intersect names
+                    target.selected = target.selected.filterTo(LinkedHashSet()) { it in names }
                     if (target.selected.isEmpty()) target.anchorIndex = null
                 }
                 .onFailure {
@@ -261,12 +285,16 @@ fun CommanderApp(
             shift && target.anchorIndex != null -> {
                 val anchor = target.anchorIndex!!
                 val range = minOf(anchor, entryIndex)..maxOf(anchor, entryIndex)
-                target.selected = range.mapNotNull { target.files.getOrNull(it)?.name }.toSet()
+                target.selected = range.mapNotNullTo(LinkedHashSet()) {
+                    target.files.getOrNull(it)?.name
+                }
             }
             ctrl -> {
-                target.selected =
-                    if (entry.name in target.selected) target.selected - entry.name
-                    else target.selected + entry.name
+                target.selected = if (entry.name in target.selected) {
+                    target.selected.filterTo(LinkedHashSet()) { it != entry.name }
+                } else {
+                    LinkedHashSet(target.selected).apply { add(entry.name) }
+                }
                 target.anchorIndex = entryIndex
             }
             else -> {
@@ -278,13 +306,14 @@ fun CommanderApp(
 
     fun selectAll() {
         val target = pane(activePane)
-        target.selected = target.files.mapTo(HashSet()) { it.name }
+        target.selected = target.files.mapTo(LinkedHashSet()) { it.name }
         target.anchorIndex = 0
         status = "已選 ${target.selected.size} 個項目"
     }
 
     /** 覆蓋檢查通過後真正加入佇列（附加走本機直接執行，不進佇列）。 */
     suspend fun enqueueApproved(
+        fromIndex: Int,
         srcLocation: Location,
         dstLocation: Location,
         approved: List<ApprovedTransfer>,
@@ -344,13 +373,15 @@ fun CommanderApp(
                 }
                 if (failure == null) failure = copyFailure
             }
+            pane(fromIndex).selected = emptySet()
+            pane(fromIndex).anchorIndex = null
             status = failure?.let { "${verb}失敗：$it" }
                 ?: "已${verb}：${approved.size} 個項目 → ${dstLocation.display()}" +
                 (if (skipped > 0) "（跳過 $skipped 個）" else "")
             reload(0); reload(1)
             return
         }
-        var taskCount = 0
+        val taskIds = mutableListOf<Long>()
         for (item in normalItems) {
             val result = if (move) {
                 c.enqueueMove(srcLocation.join(item.entry.name), dstLocation, item.dstName)
@@ -358,14 +389,31 @@ fun CommanderApp(
                 c.enqueueCopy(srcLocation.join(item.entry.name), dstLocation, item.dstName)
             }
             result
-                .onSuccess { taskCount += it.size }
+                .onSuccess { taskIds += it }
                 .onFailure { if (failure == null) failure = it.message }
         }
-        if (viaQueue) queueHidden = false
+        // TC：進佇列後選取自動清除。F2 隊列顯示 BTM；確定走前景
+        // 進度對話框追蹤這批任務（同一 core 佇列依序執行）。
+        pane(fromIndex).selected = emptySet()
+        pane(fromIndex).anchorIndex = null
+        if (taskIds.isNotEmpty()) {
+            if (viaQueue) {
+                btmHidden = false
+            } else {
+                foregroundBatch = ForegroundBatch(
+                    taskIds.toSet(),
+                    verb = when {
+                        dstLocation.endpoint is Endpoint.Adb && !move -> "上傳"
+                        else -> verb
+                    },
+                )
+                foregroundInBackground = false
+            }
+        }
         status = failure?.let { "加入佇列失敗：$it" }
-            ?: (if (viaQueue) "已添加到傳輸佇列（排在現有任務之後依序傳）：" else "已加入佇列：") +
+            ?: (if (viaQueue) "已添加到傳輸佇列（排在現有任務之後依序傳）：" else "開始${verb}：") +
             "${normalItems.size} 個項目${if (move) "（移動）" else ""} → " +
-            "${dstLocation.display()}（$taskCount 個任務）" +
+            "${dstLocation.display()}（${taskIds.size} 個任務）" +
             (if (appendItems.isNotEmpty()) "，附加 ${appendItems.size} 個（本機直接執行）" else "") +
             (if (skipped > 0) "，跳過 $skipped 個" else "") +
             (if (overwriteCheckSkipped) "；目的清單讀不到，覆蓋檢查略過" else "")
@@ -481,7 +529,7 @@ fun CommanderApp(
                 return@launch
             }
             enqueueApproved(
-                srcLocation, dst, approved, move, viaQueue, skipped,
+                fromIndex, srcLocation, dst, approved, move, viaQueue, skipped,
                 overwriteCheckSkipped = dstEntries == null,
             )
         }
@@ -496,7 +544,8 @@ fun CommanderApp(
             status = "先選檔案或資料夾再按 ${if (move) "F6" else "F5"}"
             return
         }
-        val entries = pane(fromIndex).files.filter { it.name in names }
+        val byName = pane(fromIndex).files.associateBy { it.name }
+        val entries = names.mapNotNull { byName[it] }
         startTransfer(
             fromIndex, entries, move,
             pane(1 - fromIndex).location, viaQueue, OverwritePolicy.Ask,
@@ -578,20 +627,67 @@ fun CommanderApp(
 
     fun confirmDelete() {
         val target = pane(activePane)
-        val names = target.selectedEntries().map { it.name }
+        val entries = target.selectedEntries()
         val base = target.location
         showDelete = false
         val c = client
-        if (c == null) {
-            if (base.endpoint !is Endpoint.Local) {
-                status = "ADB 刪除需要 native core，但載入失敗：${nativeError?.message}"
-                return
+        if (c == null && base.endpoint !is Endpoint.Local) {
+            status = "ADB 刪除需要 native core，但載入失敗：${nativeError?.message}"
+            return
+        }
+        scope.launch {
+            // TC：非空資料夾逐一再問（刪除/全部刪除/跳過/取消）。
+            var deleteAll = false
+            var cancelled = false
+            val approved = mutableListOf<FileEntryUi>()
+            for (entry in entries) {
+                if (!entry.isDir || deleteAll) {
+                    approved += entry
+                    continue
+                }
+                val childCount: Int? = when {
+                    c != null -> c.listDir(base.join(entry.name)).getOrNull()?.size
+                    else -> withContext(Dispatchers.IO) {
+                        File(base.path, entry.name).listFiles()?.size
+                    }
+                }
+                if (childCount == null || childCount == 0) {
+                    approved += entry
+                    continue
+                }
+                val deferred = CompletableDeferred<NonEmptyDecision>()
+                nonEmptyPrompt = NonEmptyPrompt(entry.name, deferred)
+                val decision = deferred.await()
+                nonEmptyPrompt = null
+                when (decision) {
+                    NonEmptyDecision.Delete -> approved += entry
+                    NonEmptyDecision.DeleteAll -> {
+                        deleteAll = true
+                        approved += entry
+                    }
+                    NonEmptyDecision.Skip -> Unit
+                    NonEmptyDecision.Cancel -> {
+                        cancelled = true
+                        break
+                    }
+                }
             }
-            scope.launch {
+            if (cancelled) {
+                status = "已取消刪除，未刪除任何項目"
+                return@launch
+            }
+            if (approved.isEmpty()) {
+                status = "沒有要刪除的項目"
+                return@launch
+            }
+            target.selected = emptySet()
+            target.anchorIndex = null
+            if (c == null) {
+                // native 未載入的本機 fallback：同步刪除，無進度對話框。
                 val failure = withContext(Dispatchers.IO) {
                     var error: String? = null
-                    for (name in names) {
-                        val file = File(base.path, name)
+                    for (entry in approved) {
+                        val file = File(base.path, entry.name)
                         if (!file.deleteRecursively()) {
                             error = "無法刪除：${file.path}"
                         }
@@ -599,18 +695,24 @@ fun CommanderApp(
                     error
                 }
                 status = failure?.let { "刪除失敗：$it" }
-                    ?: "已刪除：${names.size} 個項目"
+                    ?: "已刪除：${approved.size} 個項目"
                 reload(activePane)
+                return@launch
             }
-            return
-        }
-        scope.launch {
+            // 刪除走前景進度對話框（正在刪除，可按後台縮小）。
+            val taskIds = mutableListOf<Long>()
             var failure: String? = null
-            for (name in names) {
-                c.delete(base.join(name)).onFailure { failure = it.message }
+            for (entry in approved) {
+                c.delete(base.join(entry.name))
+                    .onSuccess { taskIds += it }
+                    .onFailure { failure = it.message }
+            }
+            if (taskIds.isNotEmpty()) {
+                foregroundBatch = ForegroundBatch(taskIds.toSet(), verb = "刪除")
+                foregroundInBackground = false
             }
             status = failure?.let { "刪除失敗：$it" }
-                ?: "已加入刪除佇列：${names.size} 個項目"
+                ?: "開始刪除：${approved.size} 個項目"
         }
     }
 
@@ -691,7 +793,9 @@ fun CommanderApp(
         actions.selectAll = { selectAll() }
         actions.dialogOpen = {
             showMkdir || showDelete || renameTarget != null || commandFocused ||
-                transferFrom != null || overwritePrompt != null
+                transferFrom != null || overwritePrompt != null ||
+                nonEmptyPrompt != null || abortTaskIds != null ||
+                (foregroundBatch != null && !foregroundInBackground)
         }
     }
 
@@ -736,12 +840,12 @@ fun CommanderApp(
                 reload(0); reload(1)
             }
             if (event is CoreEvent.TaskFailed) {
+                // 失敗任務自動離開清單，錯誤留狀態列 + BTM 可關閉提示。
                 status = "任務 ${event.id} 失敗：${event.message}"
+                failedNotice = "任務 ${event.id} 失敗：${event.message}"
+                btmHidden = false
             }
             if (event is CoreEvent.TaskCancelled) {
-                // 取消的 task 直接從佇列清單移除，不留「已取消」再要求
-                // 二次清除；完成/失敗的維持現況（待使用者確認 TC 行為）。
-                clearedTaskIds = clearedTaskIds + event.id
                 status = "任務 ${event.id} 已取消"
             }
             if (event is CoreEvent.QueuePaused) status = "傳輸佇列已暫停"
@@ -850,15 +954,9 @@ fun CommanderApp(
                     style = TextStyle(color = colors.muted, fontSize = 11.sp),
                     modifier = Modifier.weight(1f),
                 )
-                if (progressHidden && visibleTasks.isNotEmpty()) {
-                    Chip("顯示傳輸進度", highlighted = false) {
-                        progressHidden = false
-                    }
-                    Spacer(Modifier.width(4.dp))
-                }
-                if (queueHidden && visibleTasks.isNotEmpty()) {
+                if (btmHidden && (visibleTasks.isNotEmpty() || failedNotice != null)) {
                     Chip("顯示傳輸佇列 (${visibleTasks.size})", highlighted = false) {
-                        queueHidden = false
+                        btmHidden = false
                     }
                     Spacer(Modifier.width(4.dp))
                 }
@@ -912,106 +1010,127 @@ fun CommanderApp(
             )
         }
 
-        // 傳輸進度視窗 + 佇列清單視窗：兩個獨立浮動視窗（TC 形態），
-        // 拖標題列移動、各自隱藏，不擠壓窗格。
-        if (visibleTasks.isNotEmpty()) {
-            val onPauseResume: () -> Unit = {
-                val c = client
-                if (c == null) {
-                    status = "native core 未載入，無法控制佇列：${nativeError?.message}"
-                } else {
-                    scope.launch {
-                        val result = if (queuePaused) c.resume() else c.pause()
-                        result.onFailure {
-                            status = "佇列控制失敗：${it.message}"
+        // TC 形態：一個 BTM 視窗（進度上、清單下）+ 前景進度對話框
+        // 或按後台後的小浮動視窗。暫停/續傳是佇列層級，三處共用。
+        val onPauseResume: () -> Unit = {
+            val c = client
+            if (c == null) {
+                status = "native core 未載入，無法控制佇列：${nativeError?.message}"
+            } else {
+                scope.launch {
+                    val result = if (queuePaused) c.resume() else c.pause()
+                    result.onFailure { status = "佇列控制失敗：${it.message}" }
+                }
+            }
+        }
+        if ((visibleTasks.isNotEmpty() || failedNotice != null) && !btmHidden) {
+            BtmWindow(
+                tasks = visibleTasks,
+                paused = queuePaused,
+                speedLimitKbps = speedLimitKbps,
+                failedNotice = failedNotice,
+                onPauseResume = onPauseResume,
+                onAddSelected = { move ->
+                    // + 選單：把 active 窗格選定項目追加到佇列（任何時間）。
+                    val names = pane(activePane).selectedEntries().map { it.name }
+                    if (names.isEmpty()) {
+                        status = "先在窗格選檔案，再用 + 添加到佇列"
+                    } else {
+                        enqueueTransfer(activePane, names, move = move, viaQueue = true)
+                    }
+                },
+                onRemoveTask = { id -> abortTaskIds = setOf(id) },
+                onSetSpeedLimit = { kbps ->
+                    val c = client
+                    if (c == null) {
+                        status = "native core 未載入，本機 fallback 傳輸不支援速度限制"
+                    } else {
+                        scope.launch {
+                            c.setSpeedLimit(kbps)
+                                .onSuccess {
+                                    speedLimitKbps = kbps
+                                    status = if (kbps == null) "速度限制已解除"
+                                    else "速度限制：$kbps kB/s"
+                                }
+                                .onFailure { status = "設定速度限制失敗：${it.message}" }
                         }
                     }
-                }
-            }
-            val onCancelTask: (Long) -> Unit = { id ->
-                val c = client
-                if (c != null) {
-                    scope.launch {
-                        c.cancel(id).onFailure { status = "取消任務 $id 失敗：${it.message}" }
-                    }
-                }
-            }
-            if (!progressHidden) {
-                TransferProgressWindow(
-                    tasks = visibleTasks,
+                },
+                onDismissFailed = { failedNotice = null },
+                onHide = { btmHidden = true },
+                onDrag = { drag ->
+                    btmOffset = IntOffset(
+                        btmOffset.x + drag.x.toInt(),
+                        btmOffset.y + drag.y.toInt(),
+                    )
+                },
+                onResize = { drag ->
+                    btmWidth = (btmWidth + drag.x.dp).coerceIn(360.dp, 900.dp)
+                    btmListHeight = (btmListHeight + drag.y.dp).coerceIn(60.dp, 520.dp)
+                },
+                listHeight = btmListHeight,
+                modifier = Modifier.align(Alignment.BottomStart)
+                    .offset { btmOffset }
+                    .padding(start = 10.dp, bottom = 64.dp)
+                    .width(btmWidth),
+            )
+        }
+        foregroundBatch?.let { batch ->
+            if (foregroundInBackground) {
+                BackgroundMiniWindow(
+                    batch = batch,
+                    tasks = tasks,
                     paused = queuePaused,
-                    speedLimitKbps = speedLimitKbps,
                     onPauseResume = onPauseResume,
-                    onCancelTask = onCancelTask,
-                    onSetSpeedLimit = { kbps ->
-                        val c = client
-                        if (c == null) {
-                            status = "native core 未載入，本機 fallback 傳輸不支援速度限制"
-                        } else {
-                            scope.launch {
-                                c.setSpeedLimit(kbps)
-                                    .onSuccess {
-                                        speedLimitKbps = kbps
-                                        status = if (kbps == null) "速度限制已解除"
-                                        else "速度限制：$kbps KB/秒"
-                                    }
-                                    .onFailure { status = "設定速度限制失敗：${it.message}" }
-                            }
-                        }
-                    },
-                    onHide = { progressHidden = true },
+                    onExpand = { foregroundInBackground = false },
                     onDrag = { drag ->
-                        progressOffset = IntOffset(
-                            progressOffset.x + drag.x.toInt(),
-                            progressOffset.y + drag.y.toInt(),
+                        miniOffset = IntOffset(
+                            miniOffset.x + drag.x.toInt(),
+                            miniOffset.y + drag.y.toInt(),
                         )
                     },
                     modifier = Modifier.align(Alignment.BottomEnd)
-                        .offset { progressOffset }
+                        .offset { miniOffset }
                         .padding(end = 10.dp, bottom = 64.dp)
-                        .width(430.dp),
+                        .width(320.dp),
                 )
-            }
-            if (!queueHidden) {
-                QueueListWindow(
-                    tasks = visibleTasks,
+            } else {
+                ForegroundProgressDialog(
+                    batch = batch,
+                    tasks = tasks,
                     paused = queuePaused,
                     onPauseResume = onPauseResume,
-                    onCancelTask = onCancelTask,
-                    onMoveTask = { id, up ->
-                        val c = client
-                        if (c == null) {
-                            status = "native core 未載入，無法調整佇列順序：${nativeError?.message}"
-                        } else {
-                            scope.launch {
-                                c.moveTask(id, up)
-                                    .onSuccess { c.refreshTasks() }
-                                    .onFailure { status = "調整佇列順序失敗：${it.message}" }
-                            }
-                        }
-                    },
-                    onClearFinished = {
-                        clearedTaskIds = clearedTaskIds + visibleTasks
-                            .filter {
-                                it.status is TaskStatusUi.Finished ||
-                                    it.status is TaskStatusUi.Failed ||
-                                    it.status is TaskStatusUi.Cancelled
-                            }
-                            .map { it.id }
-                    },
-                    onHide = { queueHidden = true },
-                    onDrag = { drag ->
-                        queueOffset = IntOffset(
-                            queueOffset.x + drag.x.toInt(),
-                            queueOffset.y + drag.y.toInt(),
-                        )
-                    },
-                    modifier = Modifier.align(Alignment.BottomStart)
-                        .offset { queueOffset }
-                        .padding(start = 10.dp, bottom = 64.dp)
-                        .width(470.dp),
+                    onCancel = { abortTaskIds = batch.taskIds },
+                    onBackground = { foregroundInBackground = true },
                 )
             }
+        }
+        abortTaskIds?.let { ids ->
+            AbortConfirmDialog(
+                onConfirm = {
+                    abortTaskIds = null
+                    val c = client
+                    if (c != null) {
+                        scope.launch {
+                            for (id in ids) {
+                                c.cancel(id).onFailure {
+                                    status = "取消任務 $id 失敗：${it.message}"
+                                }
+                            }
+                        }
+                    }
+                },
+                onCancel = { abortTaskIds = null },
+            )
+        }
+        nonEmptyPrompt?.let { prompt ->
+            NonEmptyDirDialog(
+                name = prompt.name,
+                onDelete = { prompt.deferred.complete(NonEmptyDecision.Delete) },
+                onDeleteAll = { prompt.deferred.complete(NonEmptyDecision.DeleteAll) },
+                onSkip = { prompt.deferred.complete(NonEmptyDecision.Skip) },
+                onCancel = { prompt.deferred.complete(NonEmptyDecision.Cancel) },
+            )
         }
 
         if (showMkdir) {
@@ -1072,6 +1191,7 @@ fun CommanderApp(
                 },
                 onConfirm = { viaQueue -> confirmTransferDialog(viaQueue) },
                 onCancel = { transferFrom = null },
+                uploadMode = transferDstEndpoint is Endpoint.Adb && !transferMove,
             )
         }
         overwritePrompt?.let { prompt ->

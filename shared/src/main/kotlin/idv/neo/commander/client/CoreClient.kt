@@ -163,17 +163,6 @@ class CoreClient private constructor(private val handle: Long) : AutoCloseable {
             }
         )
 
-    /** BTM +/-：佇列中任務往上/往下移一格，之後 refreshTasks 拿新順序。 */
-    suspend fun moveTask(id: Long, up: Boolean): Result<List<Long>> =
-        execute(
-            buildJsonObject {
-                put("MoveTask", buildJsonObject {
-                    put("id", id)
-                    put("up", up)
-                })
-            }
-        )
-
     /** 速度限制 KB/秒；null 或 0 = 不限速。傳輸中改也即時生效。 */
     suspend fun setSpeedLimit(kbps: Long?): Result<List<Long>> =
         execute(

@@ -26,7 +26,15 @@ class PaneState(initial: Location) {
     var selected by mutableStateOf<Set<String>>(emptySet())
     var anchorIndex: Int? = null
 
-    fun selectedEntries(): List<FileEntryUi> = files.filter { it.name in selected }
+    /**
+     * 依選取時記錄的順序回傳（TC 佇列排序＝放入時間順序，一次選多個
+     * 整批排入依選取順序，不重新排序）。selected 必須用 LinkedHashSet
+     * 維持插入順序，呼叫端指派時勿用一般 Set/HashSet。
+     */
+    fun selectedEntries(): List<FileEntryUi> {
+        val byName = files.associateBy { it.name }
+        return selected.mapNotNull { byName[it] }
+    }
 }
 
 /** 拖放幾何：root 與兩窗格在 window 座標系的位置（plain holder，不觸發重組）。 */

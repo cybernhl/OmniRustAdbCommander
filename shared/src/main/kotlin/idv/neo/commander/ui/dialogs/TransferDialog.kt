@@ -42,8 +42,9 @@ enum class OverwritePolicy { Ask, ReplaceAll, SkipAll }
 
 /**
  * TC F5 複製 / F6 移動對話框：目的路徑可編輯、檔案類型過濾遮罩、
- * 確定 / F2 隊列 / 資料夾目錄（常用目錄清單）/ 選項 / 取消。
- * 本版傳輸一律走背景佇列；F2 隊列 = 加入佇列並顯示佇列視窗。
+ * 確定（前景進度對話框）/ F2 隊列（進 BTM）/ 資料夾目錄 / 選項 / 取消。
+ * 對 ADB 裝置上傳（uploadMode）是簡化對話框：無 F2、無遮罩/選項，
+ * 只有目的路徑與確定/取消，進度對話框與本機相同。
  */
 @Composable
 fun TransferDialog(
@@ -60,6 +61,7 @@ fun TransferDialog(
     onPickHotlist: (Location) -> Unit,
     onConfirm: (viaQueue: Boolean) -> Unit,
     onCancel: () -> Unit,
+    uploadMode: Boolean = false,
 ) {
     val colors = LocalCommanderColors.current
     val focusRequester = remember { FocusRequester() }
@@ -77,7 +79,8 @@ fun TransferDialog(
                             (event.key == Key.Enter || event.key == Key.NumPadEnter) -> {
                             onConfirm(false); true
                         }
-                        event.type == KeyEventType.KeyDown && event.key == Key.F2 -> {
+                        event.type == KeyEventType.KeyDown && event.key == Key.F2 &&
+                            !uploadMode -> {
                             onConfirm(true); true
                         }
                         event.type == KeyEventType.KeyDown && event.key == Key.Escape -> {
@@ -90,7 +93,11 @@ fun TransferDialog(
                 .padding(14.dp),
         ) {
             BasicText(
-                if (move) "移動 ${names.size} 個項目到：" else "複製 ${names.size} 個項目到：",
+                when {
+                    uploadMode -> "上傳 ${names.size} 個項目到："
+                    move -> "移動 ${names.size} 個項目到："
+                    else -> "複製 ${names.size} 個項目到："
+                },
                 style = TextStyle(color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.Bold),
             )
             Spacer(Modifier.height(4.dp))
@@ -140,6 +147,7 @@ fun TransferDialog(
                     }
                 }
             }
+            if (!uploadMode) {
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 BasicText(
@@ -163,7 +171,8 @@ fun TransferDialog(
                     style = TextStyle(color = colors.muted, fontSize = 11.sp),
                 )
             }
-            if (showOptions) {
+            }
+            if (!uploadMode && showOptions) {
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     BasicText(
@@ -186,20 +195,26 @@ fun TransferDialog(
                     style = TextStyle(color = colors.muted, fontSize = 11.sp),
                 )
             }
-            Spacer(Modifier.height(6.dp))
-            BasicText(
-                "傳輸一律走背景佇列依序執行；F2 隊列會加入佇列並顯示佇列視窗。",
-                style = TextStyle(color = colors.muted, fontSize = 11.sp),
-            )
+            if (!uploadMode) {
+                Spacer(Modifier.height(6.dp))
+                BasicText(
+                    "確定 = 前景傳輸（可按後台縮小）；F2 隊列 = 加入 BTM 佇列，任何時間可追加。",
+                    style = TextStyle(color = colors.muted, fontSize = 11.sp),
+                )
+            }
             Spacer(Modifier.height(12.dp))
             Row(modifier = Modifier.fillMaxWidth()) {
-                DialogButton("資料夾目錄", hot = false) { showHotlist = !showHotlist }
-                Spacer(Modifier.width(6.dp))
-                DialogButton("選項", hot = false) { showOptions = !showOptions }
+                if (!uploadMode) {
+                    DialogButton("資料夾目錄", hot = false) { showHotlist = !showHotlist }
+                    Spacer(Modifier.width(6.dp))
+                    DialogButton("選項", hot = false) { showOptions = !showOptions }
+                }
                 Spacer(Modifier.weight(1f))
                 DialogButton("取消 (Esc)", hot = false, onClick = onCancel)
-                Spacer(Modifier.width(6.dp))
-                DialogButton("F2 隊列", hot = false) { onConfirm(true) }
+                if (!uploadMode) {
+                    Spacer(Modifier.width(6.dp))
+                    DialogButton("F2 隊列", hot = false) { onConfirm(true) }
+                }
                 Spacer(Modifier.width(6.dp))
                 DialogButton("確定 (Enter)", hot = true) { onConfirm(false) }
             }

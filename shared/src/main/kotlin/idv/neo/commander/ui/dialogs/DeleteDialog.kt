@@ -62,7 +62,7 @@ fun DeleteDialog(
                 .padding(14.dp),
         ) {
             BasicText(
-                "刪除 ${names.size} 個項目？",
+                "確實要刪除這 ${names.size} 個檔案(夾)嗎？",
                 style = TextStyle(color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.Bold),
             )
             Spacer(Modifier.height(8.dp))
@@ -81,15 +81,53 @@ fun DeleteDialog(
             }
             Spacer(Modifier.height(6.dp))
             BasicText(
-                "刪除會進傳輸佇列依序執行。",
+                "非空資料夾會再逐一詢問；刪除進度可送後台。",
                 style = TextStyle(color = colors.muted, fontSize = 11.sp),
             )
             Spacer(Modifier.height(12.dp))
             Row(modifier = Modifier.fillMaxWidth()) {
                 Spacer(Modifier.weight(1f))
-                DialogButton("取消 (Esc)", hot = false, onClick = onCancel)
+                DialogButton("否 (Esc)", hot = false, onClick = onCancel)
                 Spacer(Modifier.width(6.dp))
-                DialogButton("刪除 (Enter)", hot = true, onClick = onConfirm)
+                DialogButton("是 (Enter)", hot = true, onClick = onConfirm)
+            }
+        }
+    }
+}
+
+/** TC 非空資料夾再問：刪除/全部刪除/跳過/取消。 */
+@Composable
+fun NonEmptyDirDialog(
+    name: String,
+    onDelete: () -> Unit,
+    onDeleteAll: () -> Unit,
+    onSkip: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val colors = LocalCommanderColors.current
+    DialogScrim(onCancel = onCancel) {
+        Column(
+            modifier = Modifier.width(460.dp)
+                .background(colors.pane, RoundedCornerShape(6.dp))
+                .border(1.dp, colors.line, RoundedCornerShape(6.dp))
+                .clickable { }
+                .padding(14.dp),
+        ) {
+            BasicText(
+                "資料夾不是空的，要刪除它及其中所有檔案和子資料夾嗎？",
+                style = TextStyle(color = colors.ink, fontSize = 13.sp, fontWeight = FontWeight.Bold),
+            )
+            Spacer(Modifier.height(6.dp))
+            BasicText(name, style = TextStyle(color = colors.muted, fontSize = 12.sp))
+            Spacer(Modifier.height(12.dp))
+            Row(modifier = Modifier.fillMaxWidth()) {
+                DialogButton("刪除", hot = true, onClick = onDelete)
+                Spacer(Modifier.width(6.dp))
+                DialogButton("全部刪除", hot = false, onClick = onDeleteAll)
+                Spacer(Modifier.width(6.dp))
+                DialogButton("跳過", hot = false, onClick = onSkip)
+                Spacer(Modifier.weight(1f))
+                DialogButton("取消", hot = false, onClick = onCancel)
             }
         }
     }
