@@ -738,6 +738,12 @@ fun CommanderApp(
             if (event is CoreEvent.TaskFailed) {
                 status = "任務 ${event.id} 失敗：${event.message}"
             }
+            if (event is CoreEvent.TaskCancelled) {
+                // 取消的 task 直接從佇列清單移除，不留「已取消」再要求
+                // 二次清除；完成/失敗的維持現況（待使用者確認 TC 行為）。
+                clearedTaskIds = clearedTaskIds + event.id
+                status = "任務 ${event.id} 已取消"
+            }
             if (event is CoreEvent.QueuePaused) status = "傳輸佇列已暫停"
             if (event is CoreEvent.QueueResumed) status = "傳輸佇列繼續傳輸"
         }

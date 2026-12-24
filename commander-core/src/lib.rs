@@ -212,6 +212,53 @@ mod tests {
     }
 
     #[test]
+    fn pause_is_queue_level_and_blocks_following_tasks() {
+        // User report: 10 ADB files, pause during the first, but files
+        // 2, 3, 4 kept transferring. Pause must hold the whole queue:
+        // current task stalls and no following task starts.
+        let src_dir = temp_dir("pause-queue-src");
+        let dst_dir = temp_dir("pause-queue-dst");
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            std::fs::write(src_dir.join(name), vec![9u8; 1024 * 1024]).unwrap();
+        }
+        let (session, rx) = Session::new();
+        session
+            .execute(Command::SetSpeedLimit { kbps: Some(512) })
+            .unwrap();
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            session
+                .execute(Command::EnqueueCopy {
+                    src: Location::local(src_dir.join(name).to_string_lossy()),
+                    dst_dir: Location::local(dst_dir.to_string_lossy()),
+                    dst_name: None,
+                })
+                .unwrap();
+        }
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if matches!(event, Event::TaskProgress { transferred, .. } if transferred > 0) {
+                break;
+            }
+        }
+        session.execute(Command::PauseQueue).unwrap();
+        std::thread::sleep(Duration::from_millis(800));
+        let tasks = session.tasks();
+        assert_eq!(tasks[0].status, TaskStatus::Running);
+        assert_eq!(tasks[1].status, TaskStatus::Queued);
+        assert_eq!(tasks[2].status, TaskStatus::Queued);
+        assert!(!dst_dir.join("b.bin").exists());
+        assert!(!dst_dir.join("c.bin").exists());
+        session.execute(Command::ResumeQueue).unwrap();
+        wait_finished(&rx, 3);
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            assert_eq!(
+                std::fs::read(dst_dir.join(name)).unwrap().len(),
+                1024 * 1024
+            );
+        }
+    }
+
+    #[test]
     fn cancel_while_paused_mid_transfer_ends_task() {
         let src_dir = temp_dir("pause-cancel-src");
         let dst_dir = temp_dir("pause-cancel-dst");
