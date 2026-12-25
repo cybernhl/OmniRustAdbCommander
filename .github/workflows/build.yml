@@ -116,7 +116,7 @@ jobs:
           name: OmniAdb-wfx64
           path: OmniAdb-wfx64.zip
 
-  # 直接產出可執行包：Windows EXE app image / Linux app image / macOS app，
+  # Compose 版可執行包（與上方 rust-ui 同時產出、互不影響）：：Windows EXE app image / Linux app image / macOS app，
   # 內含對應平台的 JNI native（dll/so/dylib，由 buildNativeCore 編譯打包）。
   distributable:
     strategy:
@@ -124,15 +124,15 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            artifact: OmniCommander-windows
+            artifact: OmniCommander-compose-windows
           - os: ubuntu-latest
-            artifact: OmniCommander-linux
+            artifact: OmniCommander-compose-linux
           # macos-latest 連續多次拿不到 runner（not acquired by Runner，
           # run 51582666671 及 12/21 多次）；macos-14 已退役不支援
           # （configuration 'macos-14-arm64-us-default' is not supported），
           # 改釘 macos-15（arm64）。
           - os: macos-15
-            artifact: OmniCommander-macos
+            artifact: OmniCommander-compose-macos
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

@@ -767,16 +767,30 @@ impl eframe::App for CommanderApp {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            let avail = ui.available_size();
-            ui.horizontal(|ui| {
-                ui.allocate_ui(egui::vec2(avail.x / 2.0 - 3.0, avail.y), |ui| {
-                    self.pane_ui(ui, 0);
-                });
-                ui.separator();
-                ui.allocate_ui(egui::vec2(avail.x / 2.0 - 3.0, avail.y), |ui| {
-                    self.pane_ui(ui, 1);
-                });
-            });
+            // Explicit rect split: each pane gets an exact half of the
+            // central area as its own top-down child Ui. (The previous
+            // allocate_ui inside ui.horizontal inherited the horizontal
+            // layout, so pane children were laid out left-to-right in
+            // one squeezed line in the middle of the window.)
+            let avail = ui.available_rect_before_wrap();
+            let (left, right) = split_pane_rects(avail);
+            for (idx, rect) in [(0, left), (1, right)] {
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                child.set_clip_rect(rect);
+                self.pane_ui(&mut child, idx);
+            }
+            ui.painter().line_segment(
+                [
+                    egui::pos2(avail.center().x, avail.top()),
+                    egui::pos2(avail.center().x, avail.bottom()),
+                ],
+                egui::Stroke::new(1.0_f32, c.line),
+            );
+            ui.allocate_exact_size(avail.size(), egui::Sense::hover());
         });
 
         self.dialogs_ui(ctx);
@@ -787,6 +801,14 @@ impl eframe::App for CommanderApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
+}
+
+/// Split the central area into two equal pane rects with a 1px gap.
+fn split_pane_rects(avail: egui::Rect) -> (egui::Rect, egui::Rect) {
+    let mid = avail.center().x;
+    let left = egui::Rect::from_min_max(avail.min, egui::pos2(mid - 0.5, avail.bottom()));
+    let right = egui::Rect::from_min_max(egui::pos2(mid + 0.5, avail.top()), avail.max);
+    (left, right)
 }
 
 fn apply_theme(ctx: &egui::Context, c: Colors) {
@@ -2266,5 +2288,74 @@ impl CommanderApp {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// Regression: panes allocated inside a horizontal row must stack
+    /// their children top-down and fill the central height, not lay
+    /// out left-to-right in one squeezed line (allocate_ui inherits
+    /// the parent layout).
+    #[test]
+    fn pane_allocation_stacks_vertically_full_height() {
+        let ctx = egui::Context::default();
+        let mut pane_rects = Vec::new();
+        let mut label_rects = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let avail = ui.available_rect_before_wrap();
+                let (left, right) = split_pane_rects(avail);
+                for rect in [left, right] {
+                    pane_rects.push(rect);
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    label_rects.push(child.label("drive bar").rect);
+                    label_rects.push(child.label("path bar").rect);
+                    // Scroll area must take the remaining height.
+                    let height = (child.available_height() - 22.0).max(60.0);
+                    label_rects.push(
+                        egui::ScrollArea::vertical()
+                            .max_height(height)
+                            .auto_shrink([false, false])
+                            .show(&mut child, |ui| {
+                                ui.label("entry");
+                            })
+                            .inner_rect,
+                    );
+                    label_rects.push(child.label("status").rect);
+                }
+            });
+        });
+        assert_eq!(pane_rects.len(), 2);
+        for rect in &pane_rects {
+            assert!(rect.height() > 600.0, "pane height {}", rect.height());
+            assert!(rect.width() > 400.0, "pane width {}", rect.width());
+        }
+        // Children of the first pane stack vertically, same left edge,
+        // and the scroll area fills most of the pane height.
+        assert!(label_rects[1].top() > label_rects[0].bottom());
+        assert!(label_rects[2].top() > label_rects[1].bottom());
+        assert!(
+            label_rects[2].height() > 500.0,
+            "scroll {}",
+            label_rects[2].height()
+        );
+        assert!(label_rects[3].top() > label_rects[2].bottom());
+        assert!((label_rects[1].left() - label_rects[0].left()).abs() < 1.0);
+        // Second pane starts right of the first.
+        assert!(label_rects[4].left() > pane_rects[0].right());
     }
 }
