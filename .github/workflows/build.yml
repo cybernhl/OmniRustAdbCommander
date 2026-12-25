@@ -185,18 +185,24 @@ jobs:
       - name: install virtual display + screenshot tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb imagemagick libgl1-mesa-dri libegl1 fonts-noto-cjk x11-utils > /dev/null
+          sudo apt-get install -y -qq xvfb imagemagick libgl1-mesa-dri libegl1 fonts-noto-cjk x11-utils openbox xdotool dbus-x11 > /dev/null
       - name: build Rust UI (release)
         run: cargo build -p OmniRustAdbCommander --release
       - name: run under Xvfb and screenshot
         run: |
           mkdir -p ci-screenshots
-          Xvfb :99 -screen 0 1400x900x24 &
+          Xvfb :99 -screen 0 1400x900x24 -ac +extension GLX +render -noreset &
           export DISPLAY=:99
           sleep 2
-          LIBGL_ALWAYS_SOFTWARE=1 ./target/release/OmniRustAdbCommander > /tmp/ui.log 2>&1 &
+          dbus-launch openbox > /tmp/wm.log 2>&1 &
+          sleep 2
+          LIBGL_ALWAYS_SOFTWARE=1 MESA_GL_VERSION_OVERRIDE=3.3 ./target/release/OmniRustAdbCommander > /tmp/ui.log 2>&1 &
           APP_PID=$!
-          sleep 8
+          sleep 10
+          echo "app alive: $(kill -0 $APP_PID 2>/dev/null && echo yes || echo no)"
+          xdotool search --name ".*" getwindowname %@ || true
+          xwininfo -root -tree || true
+          echo "::warning::ui.log: $(cat /tmp/ui.log | tr '\n' ' ' | cut -c1-500)"
           import -window root ci-screenshots/rust-ui-linux.png || scrot ci-screenshots/rust-ui-linux.png || xwd -root -silent | convert xwd:- ci-screenshots/rust-ui-linux.png
           ls -la ci-screenshots/
           kill $APP_PID || true
