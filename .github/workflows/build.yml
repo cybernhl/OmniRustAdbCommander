@@ -171,3 +171,48 @@ jobs:
           name: ${{ matrix.artifact }}
           path: app/build/compose/binaries/main/app/
           if-no-files-found: error
+
+  # Rust UI 實跑截圖：Xvfb 虛擬顯示啟動 exe，截圖推到 ci-screenshots 分支判讀。
+  ui-screenshot:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: install virtual display + screenshot tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb imagemagick libgl1-mesa-dri libegl1 fonts-noto-cjk x11-utils > /dev/null
+      - name: build Rust UI (release)
+        run: cargo build -p OmniRustAdbCommander --release
+      - name: run under Xvfb and screenshot
+        run: |
+          mkdir -p ci-screenshots
+          Xvfb :99 -screen 0 1400x900x24 &
+          export DISPLAY=:99
+          sleep 2
+          LIBGL_ALWAYS_SOFTWARE=1 ./target/release/OmniRustAdbCommander > /tmp/ui.log 2>&1 &
+          APP_PID=$!
+          sleep 8
+          import -window root ci-screenshots/rust-ui-linux.png || scrot ci-screenshots/rust-ui-linux.png || xwd -root -silent | convert xwd:- ci-screenshots/rust-ui-linux.png
+          ls -la ci-screenshots/
+          kill $APP_PID || true
+          cat /tmp/ui.log || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-ui-screenshot
+          path: ci-screenshots/rust-ui-linux.png
+          if-no-files-found: error
+      - name: push screenshot to ci-screenshots branch
+        if: github.ref == 'refs/heads/master'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan ci-screenshots-tmp
+          git rm -rf --cached . > /dev/null 2>&1 || true
+          git add -f ci-screenshots/rust-ui-linux.png
+          git commit -m "ci: rust-ui screenshot ${GITHUB_SHA} [skip ci]"
+          git push -f origin HEAD:ci-screenshots
