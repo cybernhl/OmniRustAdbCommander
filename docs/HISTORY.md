@@ -158,3 +158,44 @@ Slint 帶 runtime 與編譯器、iced 走 wgpu 體積較大、floem 較年輕，
 資料夾內部同名檔案直接覆蓋、不逐一詢問；macOS 打包簽章/公證未處理；
 把 Google ADB 本體編進 radb 免裝 adb.exe 的構想未實作
 （radb 是 client/protocol 層，server 仍需 adb binary 啟動）。
+
+## 9. 結案後新批：MTP/WPD 雙吃（2026-12-26 起）
+
+結案當晚使用者提出：ADB 需要開發者模式，沒開除錯時手機走 MTP，
+而 TC 內建 MTP 入口是 Windows Shell 虛擬資料夾（OLE2），
+整批空間預檢＋C 槽 Temp 暫存副本（Microsoft KB914088）造成
+「剩 20 GB、傳 19 GB」誤判容量不足、F2 佇列不可用。
+定案修正：WFX 與獨立版直走 WPD（Windows Portable Devices），
+逐 chunk 串流、逐檔查空間，不經 Shell 層。
+完整規格見 [docs/MTP-SPEC.md](MTP-SPEC.md)。
+
+參考來源（寫明參考了什麼）：
+
+- MediaAudio2（Ghisler 本人寫的 WFX plugin，BSD-style 授權附原始碼，
+  https://plugins.ghisler.com/fsplugins/wpdplug.zip ，
+  論壇帖 https://www.ghisler.ch/board/viewtopic.php?p=237326 ）：
+  移植其 WPD 呼叫邏輯到 Rust，不直接複製 C++ 程式碼。
+- Mobile Devices plugin（閉源 freeware，
+  https://totalcmd.net/plugins/MobileDevices ）：
+  只當行為基準對照（列目錄速度、背景複製、取消手感），不抄碼。
+
+ADB vs MTP/WPD 比對（速度為公開實測、非自測）：
+
+| 面向 | ADB | MTP/WPD |
+|---|---|---|
+| 前置條件 | 開發者模式＋USB 偵錯授權 | 手機選「檔案傳輸」即可 |
+| 寫入/讀取速度 | 約 2.6× / 1.7×（公開 benchmark） | 每檔一輪協商，小檔多時慢 |
+| 列目錄 | 快 2.8–5×（公開實測） | 物件屬性逐一查詢，媒體夾慢 |
+| 修改時間 | 真實 mtime 雙向保留 | 上傳後多半變複製當下 |
+| 目錄存取 | Android/data 可進 | 受 scoped storage 限制 |
+
+速度來源：https://github.com/vmurin/adb-wfx-plugin （寫入 2.6×、
+讀取 1.7×）、https://github.com/gelenmedya/rustyfiles/issues/1677
+（列目錄 2.8–5.2×）。皆為他人公開實測，本專案真機自測待補。
+
+策略定案：有 ADB 用 ADB（快且功能全），WPD 免除錯保底；
+同機雙開時裝置列並列標示來源、預設 ADB、可手動切；
+ADB 未授權/離線自動退 WPD；傳輸中斷不自動換路徑續傳。
+平台順序：Windows WPD 先做（WFX 雙吃＋Rust 版），
+Compose 之後經 JNI 跟上；Mac MTP（libmtp＋ptpcamerad＋簽章）
+與 Linux MTP（系統已有 gvfs/libmtp）暫緩。

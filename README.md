@@ -4,6 +4,8 @@
 
 開發歷程（Development History）：[docs/HISTORY.md](docs/HISTORY.md)
 
+MTP/WPD 支援規格（ADB vs MTP 比對、參考來源、選擇策略）：[docs/MTP-SPEC.md](docs/MTP-SPEC.md)
+
 ---
 
 ## English
