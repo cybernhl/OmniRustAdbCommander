@@ -970,7 +970,13 @@ impl CommanderApp {
 impl CommanderApp {
     fn drive_label(&self, idx: usize) -> String {
         match &self.panes[idx].location.endpoint {
-            Endpoint::Adb { serial } => serial.clone(),
+            Endpoint::Adb { serial } => format!("{serial} (ADB)"),
+            Endpoint::Mtp { device_id } => self
+                .devices
+                .iter()
+                .find(|d| &d.serial == device_id && d.transport == "mtp")
+                .map(|d| d.label())
+                .unwrap_or_else(|| "MTP 裝置".to_string()),
             Endpoint::Local => {
                 let path = &self.panes[idx].location.path;
                 self.roots
@@ -1012,21 +1018,25 @@ impl CommanderApp {
                             self.navigate(idx, Location::local(root));
                         }
                     }
+                    // ADB entries come first (preferred transport);
+                    // the same phone may also appear as MTP.
                     for dev in self.devices.clone() {
-                        let text = format!("{} ({})", dev.serial, dev.state);
+                        let text = dev.label();
                         if ui.selectable_label(false, text).clicked() {
-                            self.navigate(idx, Location::adb(dev.serial, "/sdcard"));
+                            let loc = dev.root_location();
+                            self.navigate(idx, loc);
                         }
                     }
                     if ui.selectable_label(false, "\\ 網路芳鄰").clicked() {
                         match self.devices.first() {
                             Some(dev) => {
-                                let serial = dev.serial.clone();
-                                self.navigate(idx, Location::adb(serial, "/sdcard"));
+                                let loc = dev.root_location();
+                                self.navigate(idx, loc);
                             }
                             None => {
                                 self.status =
-                                    "網路芳鄰：未偵測到 ADB 裝置（插上並授權 USB 偵錯）".into()
+                                    "網路芳鄰：未偵測到裝置（插上 USB，ADB 授權或 MTP 檔案傳輸）"
+                                        .into()
                             }
                         }
                     }
@@ -1043,8 +1053,9 @@ impl CommanderApp {
                         .color(c.muted),
                     );
                 }
-            } else if let Endpoint::Adb { serial } = &self.panes[idx].location.endpoint {
-                ui.label(egui::RichText::new(serial).small().color(c.muted));
+            } else {
+                let label = self.drive_label(idx);
+                ui.label(egui::RichText::new(label).small().color(c.muted));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("⟳").on_hover_text("重新整理此窗格").clicked() {
@@ -1063,6 +1074,13 @@ impl CommanderApp {
             Endpoint::Adb { serial } => {
                 format!(
                     "\\\\{serial}{}\\*.*",
+                    self.panes[idx].location.path.replace('/', "\\")
+                )
+            }
+            Endpoint::Mtp { .. } => {
+                format!(
+                    "\\\\{}{}\\*.*",
+                    self.drive_label(idx),
                     self.panes[idx].location.path.replace('/', "\\")
                 )
             }
@@ -1618,8 +1636,8 @@ impl CommanderApp {
                                         }
                                     }
                                     for dev in self.devices.clone() {
-                                        if ui.button(format!("{} /sdcard", dev.serial)).clicked() {
-                                            *dst_text = "/sdcard".into();
+                                        if ui.button(dev.label()).clicked() {
+                                            *dst_text = dev.root_location().path;
                                             ui.close_menu();
                                         }
                                     }

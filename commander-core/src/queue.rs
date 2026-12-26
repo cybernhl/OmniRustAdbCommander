@@ -372,21 +372,21 @@ fn copy(
                 &mut tracking,
             )?;
         }
-        (Endpoint::Local, Endpoint::Adb { .. }) => {
+        (Endpoint::Local, _) => {
             backend_for(&dst.endpoint).upload(
                 &PathBuf::from(&src.path),
                 &dst.path,
                 &mut tracking,
             )?;
         }
-        (Endpoint::Adb { .. }, Endpoint::Local) => {
+        (_, Endpoint::Local) => {
             backend_for(&src.endpoint).download(
                 &src.path,
                 &PathBuf::from(&dst.path),
                 &mut tracking,
             )?;
         }
-        (Endpoint::Adb { .. }, Endpoint::Adb { .. }) => {
+        (_, _) => {
             // Device-to-device goes through a local temp file.
             let tmp = std::env::temp_dir().join(format!(
                 "commander-core-{}-{}",

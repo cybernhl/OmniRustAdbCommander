@@ -28,6 +28,9 @@ pub fn backend_for(endpoint: &Endpoint) -> Box<dyn Backend> {
         Endpoint::Adb { serial } => Box::new(AdbBackend {
             serial: serial.clone(),
         }),
+        Endpoint::Mtp { device_id } => Box::new(crate::mtp::MtpBackend {
+            device_id: device_id.clone(),
+        }),
     }
 }
 
@@ -269,6 +272,8 @@ pub fn list_devices() -> CoreResult<Vec<DeviceInfo>> {
                     .state
                     .map(|s| format!("{s:?}").to_lowercase())
                     .unwrap_or_else(|| "unknown".into()),
+                transport: "adb".into(),
+                name: String::new(),
             })
         })
         .collect())
@@ -295,4 +300,14 @@ pub fn local_roots() -> Vec<String> {
         roots.push("/".to_string());
         roots
     }
+}
+
+/// ADB + MTP devices merged for device lists. ADB first (preferred
+/// transport: faster, mtime-preserving); the same phone may appear
+/// twice, once per transport, labelled via [`DeviceInfo::label`].
+/// Either side failing (no adb binary, no WPD) degrades to the other.
+pub fn list_all_devices() -> Vec<DeviceInfo> {
+    let mut devices = list_devices().unwrap_or_default();
+    devices.extend(crate::mtp::list_mtp_devices().unwrap_or_default());
+    devices
 }

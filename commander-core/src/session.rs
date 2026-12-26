@@ -6,7 +6,7 @@
 //!                    +-- backend (local fs / radb) + sequential queue
 //! ```
 
-use crate::backend::{backend_for, ensure_adb_server, list_devices, restart_adb_server};
+use crate::backend::{backend_for, ensure_adb_server, list_all_devices, restart_adb_server};
 use crate::model::{
     Command, CoreResult, DeviceInfo, Event, FileEntry, Location, TaskId, TaskKind, TaskSnapshot,
 };
@@ -35,7 +35,8 @@ impl Session {
                 let mut last: Option<Vec<DeviceInfo>> = None;
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(2));
-                    if let Ok(devices) = list_devices() {
+                    let devices = list_all_devices();
+                    {
                         if last.as_ref() != Some(&devices) {
                             last = Some(devices.clone());
                             if tx.send(Event::DevicesChanged(devices)).is_err() {
@@ -108,7 +109,7 @@ impl Session {
     /// only while the device is plugged in; UIs re-render on
     /// [`Event::DevicesChanged`].
     pub fn devices(&self) -> CoreResult<Vec<DeviceInfo>> {
-        list_devices()
+        Ok(list_all_devices())
     }
 
     pub fn refresh_devices(&self) -> CoreResult<Vec<DeviceInfo>> {

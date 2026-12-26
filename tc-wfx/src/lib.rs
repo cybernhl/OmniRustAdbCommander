@@ -1,11 +1,19 @@
-//! Total Commander WFX filesystem plugin: Android devices (via ADB)
-//! appear as folders in TC's Network Neighborhood, so TC's own dual
-//! panes, F5/F6 dialogs and F2 Queue drive the transfers. All real work
-//! is delegated to commander-core backends (radb blocking + progress).
+//! Total Commander WFX filesystem plugin: Android devices appear as
+//! folders in TC's Network Neighborhood, so TC's own dual panes, F5/F6
+//! dialogs and F2 Queue drive the transfers. All real work is delegated
+//! to commander-core backends. Both transports are listed at the root:
+//! ADB (preferred: faster, mtime-preserving) and MTP/WPD (no developer
+//! mode needed; direct WPD calls bypass Explorer's Shell layer and its
+//! whole-batch space pre-check + Temp staging, see docs/MTP-SPEC.md).
 //!
 //! Path mapping inside the plugin:
-//!   `\`                          device list + virtual actions
-//!   `\<serial>\sdcard\Download`  -> device path `/sdcard/Download`
+//!   `\`                                device list + virtual actions
+//!   `\<serial> (ADB)\sdcard\Download`  -> ADB device path `/sdcard/Download`
+//!   `\<name> (MTP)\Internal storage`   -> MTP storage root
+//!
+//! Root labels are resolved through a registry filled by the root
+//! listing (WPD PnP ids contain backslashes and cannot ride in a TC
+//! path). A bare serial still parses as ADB for old bookmarks.
 //!
 //! Build (Windows x64): `cargo build -p tc-wfx --release`, rename
 //! `omni_adb_wfx.dll` to `OmniAdb.wfx64`, install via pluginst.inf zip.
@@ -15,8 +23,11 @@
 // exported ABI sense TC expects, so the lint is allowed crate-wide.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use commander_core::backend::{backend_for, ensure_adb_server, list_devices, restart_adb_server};
+use commander_core::backend::{
+    backend_for, ensure_adb_server, list_all_devices, restart_adb_server,
+};
 use commander_core::model::{Endpoint, FileEntry};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -52,7 +63,8 @@ const INVALID_HANDLE: *mut c_void = -1isize as *mut c_void;
 
 const ACTION_RESTART: &str = "[Restart ADB server]";
 const ACTION_REFRESH: &str = "[Refresh devices]";
-const NO_DEVICE: &str = "[No ADB device detected - plug in, authorize, then Refresh]";
+const NO_DEVICE: &str =
+    "[No device detected - plug in USB (ADB authorize or MTP file transfer), then Refresh]";
 const ADB_ERROR_PREFIX: &str = "[ADB error: ";
 
 type ProgressProcW = Option<unsafe extern "system" fn(i32, *const u16, *const u16, i32) -> i32>;
@@ -93,8 +105,28 @@ pub struct RemoteInfo {
 #[derive(Debug, PartialEq)]
 enum PluginPath {
     Root,
-    Device { serial: String, path: String },
+    Device { endpoint: Endpoint, path: String },
     Action(&'static str),
+}
+
+/// Root label -> endpoint, filled by every root listing. TC paths carry
+/// the label (`Pixel 8 (MTP)`), never the raw WPD PnP id.
+static DEVICE_REGISTRY: Mutex<Option<HashMap<String, Endpoint>>> = Mutex::new(None);
+
+fn register_device(label: &str, endpoint: Endpoint) {
+    DEVICE_REGISTRY
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(label.to_string(), endpoint);
+}
+
+fn lookup_device(label: &str) -> Option<Endpoint> {
+    DEVICE_REGISTRY
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|map| map.get(label).cloned())
 }
 
 fn parse_path(path: &str) -> PluginPath {
@@ -109,10 +141,16 @@ fn parse_path(path: &str) -> PluginPath {
         return PluginPath::Action(ACTION_REFRESH);
     }
     let mut parts = trimmed.splitn(2, '\\');
-    let serial = parts.next().unwrap_or_default().to_string();
+    let label = parts.next().unwrap_or_default().to_string();
     let rest = parts.next().unwrap_or_default().replace('\\', "/");
+    // Registry hit (label from the root listing) wins; otherwise treat
+    // the first component as a bare ADB serial (pre-MTP bookmarks and
+    // the old "serial (state)" labels).
+    let endpoint = lookup_device(&label).unwrap_or_else(|| Endpoint::Adb {
+        serial: label.split(" (").next().unwrap_or(&label).to_string(),
+    });
     PluginPath::Device {
-        serial,
+        endpoint,
         path: if rest.is_empty() {
             "/".to_string()
         } else {
@@ -140,55 +178,54 @@ fn list_plugin_dir(path: &str) -> Result<Vec<FileEntry>, i32> {
                 entry(ACTION_REFRESH, false, 0, None),
                 entry(ACTION_RESTART, false, 0, None),
             ];
-            // list_devices() synchronously ensure_adb_server()s first
-            // (commander-core), so a not-yet-started server is not a
-            // reason for an empty root. Surface failures as a visible
-            // entry instead of silently showing no devices: "plugin
-            // loaded but ADB down" must look different from "plugin
-            // not registered at all". All states (unauthorized,
-            // offline, ...) are listed, labelled with their state.
-            match list_devices() {
-                Ok(devices) if devices.is_empty() => {
-                    out.push(entry(NO_DEVICE, false, 0, None));
-                }
-                Ok(devices) => {
-                    for device in devices {
-                        let label = if device.state == "device" {
-                            device.serial.clone()
-                        } else {
-                            format!("{} ({})", device.serial, device.state)
-                        };
-                        out.push(entry(&label, true, 0, None));
+            // list_all_devices() merges ADB (ensure_adb_server first,
+            // so a not-yet-started server is not a reason for an empty
+            // root) with WPD/MTP enumeration; either side failing
+            // degrades to the other. An empty root still shows a
+            // visible diagnostic entry so "plugin loaded, no device"
+            // looks different from "plugin not registered at all".
+            // All ADB states (unauthorized, offline, ...) are listed.
+            let devices = list_all_devices();
+            if devices.is_empty() {
+                out.push(entry(NO_DEVICE, false, 0, None));
+            }
+            // ADB first (preferred transport), MTP after; the same
+            // phone may appear twice, labelled by transport. Labels
+            // are made unique so the registry lookup stays exact.
+            let mut used: Vec<String> = Vec::new();
+            for device in devices {
+                let mut label = device.label();
+                if used.contains(&label) {
+                    let mut n = 2;
+                    while used.contains(&format!("{label} #{n}")) {
+                        n += 1;
                     }
+                    label = format!("{label} #{n}");
                 }
-                Err(e) => {
-                    let msg: String =
-                        e.0.chars()
-                            .map(|c| if c == '\\' || c == '/' { ' ' } else { c })
-                            .take(180)
-                            .collect();
-                    out.push(entry(&format!("{ADB_ERROR_PREFIX}{msg}]"), false, 0, None));
-                }
+                used.push(label.clone());
+                let endpoint = match device.transport.as_str() {
+                    "mtp" => Endpoint::Mtp {
+                        device_id: device.serial.clone(),
+                    },
+                    _ => Endpoint::Adb {
+                        serial: device.serial.clone(),
+                    },
+                };
+                register_device(&label, endpoint);
+                out.push(entry(&label, true, 0, None));
             }
             Ok(out)
         }
-        PluginPath::Device { serial, path } => {
-            // Strip the " (state)" suffix the root listing may have added.
-            let serial = serial.split(" (").next().unwrap_or(&serial).to_string();
-            backend_for(&Endpoint::Adb { serial })
-                .list(&path)
-                .map_err(|_| FS_FILE_NOTFOUND)
-        }
+        PluginPath::Device { endpoint, path } => backend_for(&endpoint)
+            .list(&path)
+            .map_err(|_| FS_FILE_NOTFOUND),
         PluginPath::Action(_) => Err(FS_FILE_NOTFOUND),
     }
 }
 
-fn device_of(path: &str) -> Option<(String, String)> {
+fn device_of(path: &str) -> Option<(Endpoint, String)> {
     match parse_path(path) {
-        PluginPath::Device { serial, path } => Some((
-            serial.split(" (").next().unwrap_or(&serial).to_string(),
-            path,
-        )),
+        PluginPath::Device { endpoint, path } => Some((endpoint, path)),
         _ => None,
     }
 }
@@ -443,14 +480,14 @@ pub extern "system" fn FsGetFileW(
 ) -> i32 {
     let remote = unsafe { from_wide(remote_name) };
     let local = unsafe { from_wide(local_name) };
-    let Some((serial, path)) = device_of(&remote) else {
+    let Some((endpoint, path)) = device_of(&remote) else {
         return FS_FILE_NOTSUPPORTED;
     };
     let local_path = PathBuf::from(&local);
     if local_path.exists() && copy_flags & FS_COPYFLAGS_OVERWRITE == 0 {
         return FS_FILE_EXISTS;
     }
-    let backend = backend_for(&Endpoint::Adb { serial });
+    let backend = backend_for(&endpoint);
     let mut aborted = false;
     let result = backend.download(&path, &local_path, &mut |done, total| {
         let percent = match total {
@@ -481,10 +518,10 @@ pub extern "system" fn FsPutFileW(
 ) -> i32 {
     let local = unsafe { from_wide(local_name) };
     let remote = unsafe { from_wide(remote_name) };
-    let Some((serial, path)) = device_of(&remote) else {
+    let Some((endpoint, path)) = device_of(&remote) else {
         return FS_FILE_NOTSUPPORTED;
     };
-    let backend = backend_for(&Endpoint::Adb { serial });
+    let backend = backend_for(&endpoint);
     if copy_flags & FS_COPYFLAGS_OVERWRITE == 0 && backend.stat(&path).is_ok() {
         return FS_FILE_EXISTS;
     }
@@ -520,18 +557,16 @@ pub extern "system" fn FsRenMovFileW(
 ) -> i32 {
     let old = unsafe { from_wide(old_name) };
     let new = unsafe { from_wide(new_name) };
-    let (Some((old_serial, old_path)), Some((new_serial, new_path))) =
+    let (Some((old_endpoint, old_path)), Some((new_endpoint, new_path))) =
         (device_of(&old), device_of(&new))
     else {
         return FS_FILE_NOTSUPPORTED;
     };
-    let new_backend = backend_for(&Endpoint::Adb {
-        serial: new_serial.clone(),
-    });
+    let new_backend = backend_for(&new_endpoint);
     if overwrite == 0 && new_backend.stat(&new_path).is_ok() {
         return FS_FILE_EXISTS;
     }
-    if old_serial == new_serial {
+    if old_endpoint == new_endpoint {
         // Same device: rename in place when moving; copy via temp otherwise.
         if move_file != 0 {
             return match new_backend.rename(&old_path, &new_path) {
@@ -542,7 +577,7 @@ pub extern "system" fn FsRenMovFileW(
     }
     // Cross-device or copy: download to temp, upload, delete if move.
     let tmp = std::env::temp_dir().join(format!("omni-wfx-{}", std::process::id()));
-    let old_backend = backend_for(&Endpoint::Adb { serial: old_serial });
+    let old_backend = backend_for(&old_endpoint);
     let mut aborted = false;
     let mut progress = |done: u64, total: Option<u64>| {
         let percent = match total {
@@ -574,12 +609,10 @@ pub extern "system" fn FsRenMovFileW(
 pub extern "system" fn FsMkDirW(path: *const u16) -> i32 {
     let path = unsafe { from_wide(path) };
     match device_of(&path) {
-        Some((serial, device_path)) => {
-            match backend_for(&Endpoint::Adb { serial }).mkdir(&device_path) {
-                Ok(()) => 1,
-                Err(_) => 0,
-            }
-        }
+        Some((endpoint, device_path)) => match backend_for(&endpoint).mkdir(&device_path) {
+            Ok(()) => 1,
+            Err(_) => 0,
+        },
         None => 0,
     }
 }
@@ -588,7 +621,7 @@ pub extern "system" fn FsMkDirW(path: *const u16) -> i32 {
 pub extern "system" fn FsDeleteFileW(remote_name: *const u16) -> i32 {
     let remote = unsafe { from_wide(remote_name) };
     match device_of(&remote) {
-        Some((serial, path)) => match backend_for(&Endpoint::Adb { serial }).delete(&path) {
+        Some((endpoint, path)) => match backend_for(&endpoint).delete(&path) {
             Ok(()) => 1,
             Err(_) => 0,
         },
@@ -638,14 +671,18 @@ mod tests {
         assert_eq!(
             parse_path("\\emulator-5554\\sdcard\\Download"),
             PluginPath::Device {
-                serial: "emulator-5554".into(),
+                endpoint: Endpoint::Adb {
+                    serial: "emulator-5554".into()
+                },
                 path: "/sdcard/Download".into()
             }
         );
         assert_eq!(
             parse_path("\\emulator-5554"),
             PluginPath::Device {
-                serial: "emulator-5554".into(),
+                endpoint: Endpoint::Adb {
+                    serial: "emulator-5554".into()
+                },
                 path: "/".into()
             }
         );
@@ -667,7 +704,7 @@ mod tests {
     #[test]
     fn root_diagnostics_are_actions() {
         assert_eq!(
-            parse_path("\\[No ADB device detected - plug in, authorize, then Refresh]"),
+            parse_path("\\[No device detected - plug in USB (ADB authorize or MTP file transfer), then Refresh]"),
             PluginPath::Action(ACTION_REFRESH)
         );
         assert_eq!(
@@ -675,6 +712,36 @@ mod tests {
             PluginPath::Action(ACTION_REFRESH)
         );
         assert_eq!(parse_path("\\\\"), PluginPath::Root);
+    }
+
+    #[test]
+    fn mtp_label_resolves_through_registry() {
+        register_device(
+            "Pixel 8 (MTP)",
+            Endpoint::Mtp {
+                device_id: "\\\\?\\usb#vid_18d1".into(),
+            },
+        );
+        assert_eq!(
+            parse_path("\\Pixel 8 (MTP)\\Internal storage\\DCIM"),
+            PluginPath::Device {
+                endpoint: Endpoint::Mtp {
+                    device_id: "\\\\?\\usb#vid_18d1".into()
+                },
+                path: "/Internal storage/DCIM".into()
+            }
+        );
+        // ADB label with transport suffix falls back to bare serial
+        // when the registry has not seen it (fresh TC start).
+        assert_eq!(
+            parse_path("\\ZY32KJJFG8 (ADB)\\sdcard"),
+            PluginPath::Device {
+                endpoint: Endpoint::Adb {
+                    serial: "ZY32KJJFG8".into()
+                },
+                path: "/sdcard".into()
+            }
+        );
     }
 
     #[test]
