@@ -8,7 +8,7 @@
 //!
 //! Kotlin side: `idv.neo.commander.NativeCore`.
 
-use commander_core::{local_roots, Command, Event, Location, Session};
+use commander_core::{local_roots, Command, DeviceInfo, Event, Location, Session};
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jlong, jstring};
 use jni::JNIEnv;
@@ -22,6 +22,16 @@ struct NativeSession {
 
 fn ok_json<T: serde::Serialize>(payload: T) -> String {
     serde_json::json!({ "ok": payload }).to_string()
+}
+
+/// The Compose shell does not speak MTP yet (docs/MTP-SPEC.md batch
+/// plan); hide MTP devices from it instead of letting a WPD PnP id be
+/// mistaken for an ADB serial.
+fn adb_only(devices: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
+    devices
+        .into_iter()
+        .filter(|d| d.transport == "adb")
+        .collect()
 }
 
 fn err_json(message: impl std::fmt::Display) -> String {
@@ -118,7 +128,7 @@ pub extern "system" fn Java_idv_neo_commander_NativeCore_nativeDevices(
 ) -> jstring {
     let reply = (|| -> Result<String, String> {
         let native = unsafe { session_ref(handle) }.ok_or("invalid handle")?;
-        let devices = native.session.devices().map_err(|e| e.0)?;
+        let devices = adb_only(native.session.devices().map_err(|e| e.0)?);
         Ok(ok_json(devices))
     })()
     .unwrap_or_else(err_json);
@@ -163,6 +173,9 @@ pub extern "system" fn Java_idv_neo_commander_NativeCore_nativePollEvent(
     };
     let timeout = Duration::from_millis(timeout_ms.max(0) as u64);
     match native.events.recv_timeout(timeout) {
+        Ok(Event::DevicesChanged(devices)) => {
+            to_jstring(&mut env, ok_json(Event::DevicesChanged(adb_only(devices))))
+        }
         Ok(event) => to_jstring(&mut env, ok_json(event)),
         Err(mpsc::RecvTimeoutError::Timeout) => std::ptr::null_mut(),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
