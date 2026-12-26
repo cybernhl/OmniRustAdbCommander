@@ -2,6 +2,8 @@
 
 [English](#english) | [繁體中文](#繁體中文) | [简体中文](#简体中文)
 
+開發歷程（Development History）：[docs/HISTORY.md](docs/HISTORY.md)
+
 ---
 
 ## English
