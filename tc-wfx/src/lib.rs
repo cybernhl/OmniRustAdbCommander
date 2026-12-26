@@ -607,6 +607,11 @@ pub extern "system" fn FsRenMovFileW(
 
 #[no_mangle]
 pub extern "system" fn FsMkDirW(path: *const u16) -> i32 {
+    // A panic must never unwind across the FFI boundary into TC.
+    std::panic::catch_unwind(|| fs_mkdir(path)).unwrap_or(0)
+}
+
+fn fs_mkdir(path: *const u16) -> i32 {
     let path = unsafe { from_wide(path) };
     match device_of(&path) {
         Some((endpoint, device_path)) => match backend_for(&endpoint).mkdir(&device_path) {
@@ -619,6 +624,10 @@ pub extern "system" fn FsMkDirW(path: *const u16) -> i32 {
 
 #[no_mangle]
 pub extern "system" fn FsDeleteFileW(remote_name: *const u16) -> i32 {
+    std::panic::catch_unwind(|| fs_delete_file(remote_name)).unwrap_or(0)
+}
+
+fn fs_delete_file(remote_name: *const u16) -> i32 {
     let remote = unsafe { from_wide(remote_name) };
     match device_of(&remote) {
         Some((endpoint, path)) => match backend_for(&endpoint).delete(&path) {

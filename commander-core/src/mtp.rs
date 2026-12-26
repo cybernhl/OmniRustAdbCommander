@@ -748,7 +748,7 @@ mod imp {
                 };
                 let id_wide = wide(object_id);
                 let variant = lpwstr_variant(&id_wide);
-                if let Err(e) = collection.Add(&variant) {
+                if let Err(e) = collection.Add(&*variant) {
                     return err("queue delete", e);
                 }
                 // The variant borrows id_wide; WPD copies it on Add.
@@ -790,7 +790,7 @@ mod imp {
                     };
                     let id_wide = wide(&object_id);
                     let variant = lpwstr_variant(&id_wide);
-                    if let Err(e) = collection.Add(&variant) {
+                    if let Err(e) = collection.Add(&*variant) {
                         return err("queue move", e);
                     }
                     let dest_wide = wide(&dest_id);
@@ -1000,14 +1000,17 @@ mod imp {
     }
 
     /// PROPVARIANT borrowing a wide string; WPD copies it on Add, so
-    /// the buffer only has to outlive that call.
-    fn lpwstr_variant(wide: &[u16]) -> PROPVARIANT {
+    /// the buffer only has to outlive that call. ManuallyDrop is
+    /// load-bearing: PROPVARIANT's Drop calls PropVariantClear, which
+    /// would CoTaskMemFree the borrowed Rust buffer and corrupt the
+    /// host process heap (this crashed Total Commander on MTP delete).
+    fn lpwstr_variant(wide: &[u16]) -> std::mem::ManuallyDrop<PROPVARIANT> {
         let mut variant = PROPVARIANT::default();
         unsafe {
             (*variant.Anonymous.Anonymous).vt = VT_LPWSTR;
             (*variant.Anonymous.Anonymous).Anonymous.pwszVal = PWSTR(wide.as_ptr() as *mut u16);
         }
-        variant
+        std::mem::ManuallyDrop::new(variant)
     }
 
     fn parent_of(path: &str) -> String {
@@ -1052,6 +1055,21 @@ mod imp {
     // Silence unused-import noise for keys only referenced in docs.
     #[allow(dead_code)]
     fn _keys(_: &PROPERTYKEY) {}
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn borrowed_lpwstr_variant_drop_does_not_free_buffer() {
+            let buf = wide("object-id");
+            let variant = lpwstr_variant(&buf);
+            #[allow(undropped_manually_drops)]
+            drop(variant);
+            // Buffer must still be intact and owned by us.
+            assert_eq!(buf, wide("object-id"));
+        }
+    }
 }
 
 pub use imp::list_mtp_devices;
